@@ -1,10 +1,15 @@
-# Dockerfile for DGX Spark (ARM64 + NVIDIA Blackwell GB10, CUDA 13.0)
+# Dockerfile for DGX Spark (ARM64 + NVIDIA Blackwell GB10, CUDA 13.3)
 # Builds onnxruntime-gpu from source since no arm64 PyPI wheel exists for CUDA 13.
+#
+# CUDA 13.2.x and 13.3.0 cannot be used: their bundled CCCL (3.2.0 / 3.3.3) has an
+# ill-formed class-head name in cub/device/device_transform.cuh that GCC rejects
+# (NVIDIA/cccl#8833, microsoft/onnxruntime#28023). The fix landed in CCCL 3.3.4,
+# which ships with CUDA 13.3.1.
 
 # ---------------------------------------------------------------------------
 # Stage 1: Build onnxruntime-gpu from source for ARM64 + Blackwell (SM_121)
 # ---------------------------------------------------------------------------
-FROM nvidia/cuda:13.0.2-cudnn-devel-ubuntu24.04 AS builder-ort
+FROM nvidia/cuda:13.3.1-cudnn-devel-ubuntu24.04 AS builder-ort
 
 # renovate: datasource=github-tags depName=microsoft/onnxruntime
 ARG ORT_VERSION="v1.28.0"
@@ -74,7 +79,7 @@ RUN ./build.sh \
     --use_cuda \
     --cuda_home /usr/local/cuda \
     --cudnn_home /usr \
-    --cuda_version 13.0 \
+    --cuda_version 13.3 \
     --parallel ${ORT_BUILD_JOBS} \
     --cmake_extra_defines \
       "CMAKE_CUDA_ARCHITECTURES=120;121;121-virtual" \
@@ -122,7 +127,7 @@ RUN uv pip uninstall onnxruntime onnxruntime-gpu 2>/dev/null || true && \
 # ---------------------------------------------------------------------------
 # Stage 3: Minimal production image
 # ---------------------------------------------------------------------------
-FROM nvidia/cuda:13.0.2-cudnn-runtime-ubuntu24.04 AS prod
+FROM nvidia/cuda:13.3.1-cudnn-runtime-ubuntu24.04 AS prod
 
 COPY --from=builder /usr/local/bin/python3 /usr/local/bin/python3
 COPY --from=builder /usr/local/bin/python3.11 /usr/local/bin/python3.11
