@@ -1,4 +1,4 @@
-# Dockerfile for DGX Spark (ARM64 + NVIDIA Blackwell GB10, CUDA 13.3, Python 3.12)
+# Dockerfile for DGX Spark (ARM64 + NVIDIA Blackwell GB10, CUDA 13.3, Python 3.14)
 # Builds onnxruntime-gpu from source since no arm64 PyPI wheel exists for CUDA 13.
 #
 # CUDA 13.2.x and 13.3.0 cannot be used: their bundled CCCL (3.2.0 / 3.3.3) has an
@@ -9,7 +9,7 @@
 # ---------------------------------------------------------------------------
 # Stage 1: Build onnxruntime-gpu from source for ARM64 + Blackwell (SM_121)
 # ---------------------------------------------------------------------------
-FROM nvidia/cuda:13.3.1-cudnn-devel-ubuntu24.04 AS builder-ort
+FROM nvidia/cuda:13.3.1-cudnn-devel-ubuntu26.04 AS builder-ort
 
 # renovate: datasource=github-tags depName=microsoft/onnxruntime
 ARG ORT_VERSION="v1.28.0"
@@ -18,8 +18,8 @@ ARG ORT_VERSION="v1.28.0"
 # (= nproc) can OOM on a box that is also running other workloads.
 ARG ORT_BUILD_JOBS=8
 
-# Python 3.12 is what Ubuntu 24.04 ships, so it comes straight from the distro.
-# Every stage uses that same interpreter, which keeps the wheel's cp312 ABI tag
+# Python 3.14 is what Ubuntu 26.04 ships, so it comes straight from the distro.
+# Every stage uses that same interpreter, which keeps the wheel's cp314 ABI tag
 # valid all the way into the production image.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     python3 python3-dev python3-venv python3-pip \
@@ -70,10 +70,16 @@ WORKDIR /onnxruntime
 # actually runs (CLIP, ArcFace, OCR), 121-virtual so the LLM/MoE code ships as
 # PTX and the symbols exist. Immich never dispatches MoE ops, so the JIT cost of
 # the PTX path is never paid.
+# --compile_no_warning_as_error is required on Ubuntu 26.04. Its libstdc++ 15
+# marks <ciso646> as removed-in-C++20 with a #warning, and ORT compiles with
+# -Werror, so the CUTLASS/MoE targets that reach the header through
+# cuda_common.h (onnxruntime_providers_cuda_llm, ..._cuda_sm90_tma) fail to
+# build. GCC 13 on Ubuntu 24.04 does not emit that warning.
 RUN ./build.sh \
     --config Release \
     --build_wheel \
     --allow_running_as_root \
+    --compile_no_warning_as_error \
     --use_cuda \
     --cuda_home /usr/local/cuda \
     --cudnn_home /usr \
@@ -92,7 +98,7 @@ RUN mkdir /ort-wheel && cp build/Linux/Release/dist/onnxruntime_gpu-*.whl /ort-w
 # Same base as the prod stage, so the venv is built against exactly the
 # interpreter, glibc and CUDA runtime it will be copied onto. g++ is needed
 # because insightface ships no wheel and is compiled from its sdist.
-FROM nvidia/cuda:13.3.1-cudnn-runtime-ubuntu24.04 AS builder
+FROM nvidia/cuda:13.3.1-cudnn-runtime-ubuntu26.04 AS builder
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -104,10 +110,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY --from=ghcr.io/astral-sh/uv:0.8.15@sha256:a5727064a0de127bdb7c9d3c1383f3a9ac307d9f2d8a391edc7896c54289ced0 /uv /uvx /bin/
 
+# This image resolves its dependencies from uv.dgx-spark.lock rather than the
+# shared uv.lock, which pins kiwisolver 1.4.5 (via insightface 0.7.3 ->
+# matplotlib) — no cp314 wheel exists and its sdist does not build on 3.14.
+# Keeping a separate lock leaves the upstream one untouched, so merges from
+# immich-app/immich stay conflict-free. uv has no flag for an alternate lock
+# path, so regenerate it out of tree:
+#   cp pyproject.toml uv.lock "$tmp"/ && (cd "$tmp" && uv lock --upgrade)
+#   cp "$tmp"/uv.lock uv.dgx-spark.lock
 RUN --mount=type=cache,target=/root/.cache/uv \
-    --mount=type=bind,source=uv.lock,target=uv.lock \
+    --mount=type=bind,source=uv.dgx-spark.lock,target=uv.lock \
     --mount=type=bind,source=pyproject.toml,target=pyproject.toml \
-    uv sync --frozen --python /usr/bin/python3.12 --extra cpu --no-dev --no-editable --no-install-project --compile-bytecode --no-progress --active --link-mode copy
+    uv sync --frozen --python /usr/bin/python3.14 --extra cpu --no-dev --no-editable --no-install-project --compile-bytecode --no-progress --active --link-mode copy
 
 COPY --from=builder-ort /ort-wheel /ort-wheel
 # Uninstall the CPU onnxruntime installed by uv sync before putting in our
@@ -122,26 +136,28 @@ COPY --from=builder-ort /ort-wheel /ort-wheel
 RUN uv pip uninstall onnxruntime onnxruntime-gpu 2>/dev/null || true && \
     uv pip install --no-deps /ort-wheel/onnxruntime_gpu-*.whl && \
     rm -rf /ort-wheel && \
-    test -f /opt/venv/lib/python3.12/site-packages/onnxruntime/capi/libonnxruntime_providers_cuda.so && \
-    test ! -e /opt/venv/lib/python3.12/site-packages/onnxruntime/capi/onnxruntime_pybind11_state.cpython-312-aarch64-linux-gnu.so
+    test -f /opt/venv/lib/python3.14/site-packages/onnxruntime/capi/libonnxruntime_providers_cuda.so && \
+    test ! -e /opt/venv/lib/python3.14/site-packages/onnxruntime/capi/onnxruntime_pybind11_state.cpython-314-aarch64-linux-gnu.so
 
 # ---------------------------------------------------------------------------
 # Stage 3: Minimal production image
 # ---------------------------------------------------------------------------
-FROM nvidia/cuda:13.3.1-cudnn-runtime-ubuntu24.04 AS prod
+FROM nvidia/cuda:13.3.1-cudnn-runtime-ubuntu26.04 AS prod
 
-ENV LD_PRELOAD=/usr/lib/libmimalloc.so.2 \
+# Ubuntu 26.04 renamed two runtime packages: libmimalloc2.0 -> libmimalloc3
+# (soname libmimalloc.so.3) and libglib2.0-0 -> libglib2.0-0t64.
+ENV LD_PRELOAD=/usr/lib/libmimalloc.so.3 \
     MACHINE_LEARNING_MODEL_ARENA=false
 
-# python3 is the distro's 3.12, the same interpreter the venv was built against,
+# python3 is the distro's 3.14, the same interpreter the venv was built against,
 # so it is installed here rather than copied out of the builder stage.
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends python3 tini ccache libgl1 libglib2.0-0 libgomp1 libmimalloc2.0 && \
+    apt-get install -y --no-install-recommends python3 tini ccache libgl1 libglib2.0-0t64 libgomp1 libmimalloc3 && \
     apt-get autoremove -yqq && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/*
 
-RUN ln -s "/usr/lib/$(arch)-linux-gnu/libmimalloc.so.2" /usr/lib/libmimalloc.so.2
+RUN ln -s "/usr/lib/$(arch)-linux-gnu/libmimalloc.so.3" /usr/lib/libmimalloc.so.3
 
 WORKDIR /usr/src
 ENV TRANSFORMERS_CACHE=/cache \
