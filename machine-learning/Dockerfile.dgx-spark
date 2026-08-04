@@ -1,4 +1,4 @@
-# Dockerfile for DGX Spark (ARM64 + NVIDIA Blackwell GB10, CUDA 13.3)
+# Dockerfile for DGX Spark (ARM64 + NVIDIA Blackwell GB10, CUDA 13.3, Python 3.12)
 # Builds onnxruntime-gpu from source since no arm64 PyPI wheel exists for CUDA 13.
 #
 # CUDA 13.2.x and 13.3.0 cannot be used: their bundled CCCL (3.2.0 / 3.3.3) has an
@@ -18,15 +18,13 @@ ARG ORT_VERSION="v1.28.0"
 # (= nproc) can OOM on a box that is also running other workloads.
 ARG ORT_BUILD_JOBS=8
 
-# Ubuntu 24.04 ships Python 3.12; install 3.11 from deadsnakes PPA
+# Python 3.12 is what Ubuntu 24.04 ships, so it comes straight from the distro.
+# Every stage uses that same interpreter, which keeps the wheel's cp312 ABI tag
+# valid all the way into the production image.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    software-properties-common && \
-    add-apt-repository -y ppa:deadsnakes/ppa && \
-    apt-get update && apt-get install -y --no-install-recommends \
-    python3.11 python3.11-dev python3.11-venv python3-pip \
+    python3 python3-dev python3-venv python3-pip \
     cmake git g++ && \
-    rm -rf /var/lib/apt/lists/* && \
-    update-alternatives --install /usr/bin/python3 python3 /usr/bin/python3.11 1
+    rm -rf /var/lib/apt/lists/*
 
 # ORT build needs numpy for Python::NumPy CMake target
 RUN python3 -m pip install --break-system-packages --ignore-installed numpy packaging wheel setuptools
@@ -91,13 +89,17 @@ RUN mkdir /ort-wheel && cp build/Linux/Release/dist/onnxruntime_gpu-*.whl /ort-w
 # ---------------------------------------------------------------------------
 # Stage 2: Install Immich ML Python deps + custom ORT wheel
 # ---------------------------------------------------------------------------
-FROM python:3.11-bookworm AS builder
+# Same base as the prod stage, so the venv is built against exactly the
+# interpreter, glibc and CUDA runtime it will be copied onto. g++ is needed
+# because insightface ships no wheel and is compiled from its sdist.
+FROM nvidia/cuda:13.3.1-cudnn-runtime-ubuntu24.04 AS builder
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     VIRTUAL_ENV=/opt/venv
 
-RUN apt-get update && apt-get install -y --no-install-recommends g++ && \
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3 python3-dev python3-venv g++ && \
     rm -rf /var/lib/apt/lists/*
 
 COPY --from=ghcr.io/astral-sh/uv:0.8.15@sha256:a5727064a0de127bdb7c9d3c1383f3a9ac307d9f2d8a391edc7896c54289ced0 /uv /uvx /bin/
@@ -105,7 +107,7 @@ COPY --from=ghcr.io/astral-sh/uv:0.8.15@sha256:a5727064a0de127bdb7c9d3c1383f3a9a
 RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=bind,source=uv.lock,target=uv.lock \
     --mount=type=bind,source=pyproject.toml,target=pyproject.toml \
-    uv sync --frozen --extra cpu --no-dev --no-editable --no-install-project --compile-bytecode --no-progress --active --link-mode copy
+    uv sync --frozen --python /usr/bin/python3.12 --extra cpu --no-dev --no-editable --no-install-project --compile-bytecode --no-progress --active --link-mode copy
 
 COPY --from=builder-ort /ort-wheel /ort-wheel
 # Uninstall the CPU onnxruntime installed by uv sync before putting in our
@@ -115,31 +117,26 @@ COPY --from=builder-ort /ort-wheel /ort-wheel
 # package's plain onnxruntime_pybind11_state.so. Without this uninstall the
 # container silently runs on CPU with only Azure/CPU execution providers.
 #
-# Note: the wheel cannot be imported in this stage. It is built against Ubuntu
-# 24.04 (glibc 2.39) while this builder is bookworm (glibc 2.36), so the import
-# check lives in the prod stage, which is Ubuntu 24.04 as well.
+# The import check itself still lives in the prod stage, where it runs against
+# the venv as it is actually shipped.
 RUN uv pip uninstall onnxruntime onnxruntime-gpu 2>/dev/null || true && \
     uv pip install --no-deps /ort-wheel/onnxruntime_gpu-*.whl && \
     rm -rf /ort-wheel && \
-    test -f /opt/venv/lib/python3.11/site-packages/onnxruntime/capi/libonnxruntime_providers_cuda.so && \
-    test ! -e /opt/venv/lib/python3.11/site-packages/onnxruntime/capi/onnxruntime_pybind11_state.cpython-311-aarch64-linux-gnu.so
+    test -f /opt/venv/lib/python3.12/site-packages/onnxruntime/capi/libonnxruntime_providers_cuda.so && \
+    test ! -e /opt/venv/lib/python3.12/site-packages/onnxruntime/capi/onnxruntime_pybind11_state.cpython-312-aarch64-linux-gnu.so
 
 # ---------------------------------------------------------------------------
 # Stage 3: Minimal production image
 # ---------------------------------------------------------------------------
 FROM nvidia/cuda:13.3.1-cudnn-runtime-ubuntu24.04 AS prod
 
-COPY --from=builder /usr/local/bin/python3 /usr/local/bin/python3
-COPY --from=builder /usr/local/bin/python3.11 /usr/local/bin/python3.11
-COPY --from=builder /usr/local/lib/python3.11 /usr/local/lib/python3.11
-COPY --from=builder /usr/local/lib/libpython3.11.so* /usr/local/lib/
-RUN ldconfig
-
 ENV LD_PRELOAD=/usr/lib/libmimalloc.so.2 \
     MACHINE_LEARNING_MODEL_ARENA=false
 
+# python3 is the distro's 3.12, the same interpreter the venv was built against,
+# so it is installed here rather than copied out of the builder stage.
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends tini ccache libgl1 libglib2.0-0 libgomp1 libmimalloc2.0 && \
+    apt-get install -y --no-install-recommends python3 tini ccache libgl1 libglib2.0-0 libgomp1 libmimalloc2.0 && \
     apt-get autoremove -yqq && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/*
