@@ -9,7 +9,7 @@
 # ---------------------------------------------------------------------------
 # Stage 1: Build onnxruntime-gpu from source for ARM64 + Blackwell (SM_121)
 # ---------------------------------------------------------------------------
-FROM nvidia/cuda:13.3.1-cudnn-devel-ubuntu26.04 AS builder-ort
+FROM nvidia/cuda:13.3.1-cudnn-devel-ubuntu26.04@sha256:ac4f1f98a10e63a6c6fec134f6e234205f92498f794a49ea674fad3192f54a37 AS builder-ort
 
 # renovate: datasource=github-tags depName=microsoft/onnxruntime
 ARG ORT_VERSION="v1.28.0"
@@ -96,9 +96,9 @@ RUN mkdir /ort-wheel && cp build/Linux/Release/dist/onnxruntime_gpu-*.whl /ort-w
 # Stage 2: Install Immich ML Python deps + custom ORT wheel
 # ---------------------------------------------------------------------------
 # Same base as the prod stage, so the venv is built against exactly the
-# interpreter, glibc and CUDA runtime it will be copied onto. g++ is needed
-# because insightface ships no wheel and is compiled from its sdist.
-FROM nvidia/cuda:13.3.1-cudnn-runtime-ubuntu26.04 AS builder
+# interpreter, glibc and CUDA runtime it will be copied onto. g++ stays because
+# not every transitive dependency publishes an aarch64 cp314 wheel.
+FROM nvidia/cuda:13.3.1-cudnn-runtime-ubuntu26.04@sha256:c95ab9284413f54e82c83f35016e59711ef9c32d5f5a586391b2825faa7f242c AS builder
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -108,14 +108,24 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     python3 python3-dev python3-venv g++ && \
     rm -rf /var/lib/apt/lists/*
 
-COPY --from=ghcr.io/astral-sh/uv:0.8.15@sha256:a5727064a0de127bdb7c9d3c1383f3a9ac307d9f2d8a391edc7896c54289ced0 /uv /uvx /bin/
+COPY --from=ghcr.io/astral-sh/uv:0.12.1@sha256:cf4eedcaa81655197f625739489effcbe71b61ceb1506f332c3facae5deceded /uv /uvx /bin/
 
 # This image resolves its dependencies from uv.dgx-spark.lock rather than the
-# shared uv.lock, which pins kiwisolver 1.4.5 (via insightface 0.7.3 ->
-# matplotlib) — no cp314 wheel exists and its sdist does not build on 3.14.
+# shared uv.lock. Two reasons:
+#
+#   1. the shared lock pins kiwisolver 1.4.5 (via insightface 0.7.3 ->
+#      matplotlib), which has no cp314 wheel and whose sdist does not build on
+#      3.14;
+#   2. insightface and rapidocr both depend on opencv-python, the GUI build,
+#      which lands next to the opencv-python-headless this project declares —
+#      two copies of the same native libraries. An override drops it.
+#
 # Keeping a separate lock leaves the upstream one untouched, so merges from
 # immich-app/immich stay conflict-free. uv has no flag for an alternate lock
-# path, so regenerate it out of tree:
+# path, so regenerate it out of tree, adding the override to the scratch copy of
+# pyproject.toml (it is recorded in the lock's [manifest] section):
+#   [tool.uv]
+#   override-dependencies = ["opencv-python; python_version < '3'"]
 #   cp pyproject.toml uv.lock "$tmp"/ && (cd "$tmp" && uv lock --upgrade)
 #   cp "$tmp"/uv.lock uv.dgx-spark.lock
 RUN --mount=type=cache,target=/root/.cache/uv \
@@ -142,7 +152,7 @@ RUN uv pip uninstall onnxruntime onnxruntime-gpu 2>/dev/null || true && \
 # ---------------------------------------------------------------------------
 # Stage 3: Minimal production image
 # ---------------------------------------------------------------------------
-FROM nvidia/cuda:13.3.1-cudnn-runtime-ubuntu26.04 AS prod
+FROM nvidia/cuda:13.3.1-cudnn-runtime-ubuntu26.04@sha256:c95ab9284413f54e82c83f35016e59711ef9c32d5f5a586391b2825faa7f242c AS prod
 
 # Ubuntu 26.04 renamed two runtime packages: libmimalloc2.0 -> libmimalloc3
 # (soname libmimalloc.so.3) and libglib2.0-0 -> libglib2.0-0t64.
