@@ -552,15 +552,15 @@ git commit -m "build(ml): force PP-OCRv6 medium on DGX Spark"
 - Consumes: committed implementation from Tasks 1-3 and local NVIDIA Container Toolkit access.
 - Produces: current evidence for unit/type/lint gates, image construction, baked configuration, real OCR response, canonical v6 model loading, and CUDA-process activity; no production container is changed.
 
-- [ ] **Step 1: Run the complete machine-learning checklist**
+- [ ] **Step 1: Run the repository-defined machine-learning CPU CI gate**
 
 Run from the repository root:
 
 ```bash
-mise //machine-learning:checklist
+mise //machine-learning:ci-unit
 ```
 
-Expected: install, format, lint, mypy, and pytest all exit 0. Record the exact pytest pass count from the output.
+Expected: the CPU-extra install, format, lint, mypy, and pytest tasks all exit 0. Record the exact pytest pass and skip counts from the output.
 
 - [ ] **Step 2: Verify scope and standard-image isolation**
 
@@ -634,21 +634,25 @@ curl -fsS http://127.0.0.1:33003/ping
 curl -fsS -X POST http://127.0.0.1:33003/predict \
   -F 'entries={"ocr":{"detection":{"modelName":"PP-OCRv5_mobile","options":{"minScore":0.5,"maxResolution":736}},"recognition":{"modelName":"PP-OCRv5_server","options":{"minScore":0.8}}}}' \
   -F 'image=@mobile/assets/feature_message/ocr.webp' \
-  | tee /tmp/immich-ppocrv6-acceptance.json
+  | jq -e '
+      .ocr as $ocr
+      | ($ocr.text | type == "array" and length > 0 and all(.[]; type == "string" and length > 0))
+        and ($ocr.box | type == "array" and length > 0 and (length % 8 == 0))
+        and ($ocr.boxScore | type == "array" and length > 0)
+        and ($ocr.textScore | type == "array" and length > 0)
+        and (($ocr.box | length) / 8 == ($ocr.text | length))
+        and (($ocr.boxScore | length) == ($ocr.text | length))
+        and (($ocr.textScore | length) == ($ocr.text | length))
+    '
 ```
 
-Expected: `/ping` returns `pong`; `/predict` returns HTTP 200 and JSON despite the two different v5 names sent in the request.
+Expected: `/ping` returns `pong`; `/predict` returns HTTP 200 despite the two different v5 names, and `jq` prints only `true` after validating non-empty arrays, non-empty recognized strings, and matching text/box/score counts. The response body and recognized text are not persisted or printed.
 
-- [ ] **Step 7: Validate response shape, canonical v6 logs, and CUDA activity**
+- [ ] **Step 7: Validate canonical v6 logs and CUDA activity**
 
 Run:
 
 ```bash
-jq -e '.ocr.text | type == "array" and length > 0' /tmp/immich-ppocrv6-acceptance.json
-jq -e '.ocr.box | type == "array" and length > 0 and (length % 8 == 0)' /tmp/immich-ppocrv6-acceptance.json
-jq -e '.ocr.boxScore | type == "array" and length > 0' /tmp/immich-ppocrv6-acceptance.json
-jq -e '.ocr.textScore | type == "array" and length > 0' /tmp/immich-ppocrv6-acceptance.json
-
 docker logs "$IMMICH_OCR_ACCEPT_CONTAINER" 2>&1 \
   | rg "Loading (detection|recognition) model 'PP-OCRv6_medium'"
 docker logs "$IMMICH_OCR_ACCEPT_CONTAINER" 2>&1 \
@@ -664,7 +668,7 @@ awk -F, '
 ' /tmp/immich-ppocrv6-container-pids.txt /tmp/immich-ppocrv6-compute-apps.csv
 ```
 
-Expected: all four response assertions pass; logs show both canonical `PP-OCRv6_medium` model halves and `CUDAExecutionProvider`; at least one container Python PID is present in NVIDIA's active compute-app list after the real workload.
+Expected: logs show both canonical `PP-OCRv6_medium` model halves and `CUDAExecutionProvider`; at least one container Python PID is present in NVIDIA's active compute-app list after the real workload. Step 6 already validated the response without persisting it.
 
 - [ ] **Step 8: Stop only the isolated acceptance container**
 
