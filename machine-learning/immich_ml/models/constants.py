@@ -76,6 +76,7 @@ _INSIGHTFACE_MODELS = {
 
 
 _PADDLE_MODELS = {
+    "PP-OCRv6_medium",
     "PP-OCRv5_server",
     "PP-OCRv5_mobile",
     "CH__PP-OCRv5_server",

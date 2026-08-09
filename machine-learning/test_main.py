@@ -25,12 +25,14 @@ from immich_ml.models.base import InferenceModel
 from immich_ml.models.cache import ModelCache
 from immich_ml.models.clip.textual import MClipTextualEncoder, OpenClipTextualEncoder
 from immich_ml.models.clip.visual import OpenClipVisualEncoder
+from immich_ml.models.constants import get_model_source
 from immich_ml.models.facial_recognition.detection import FaceDetector
 from immich_ml.models.facial_recognition.recognition import FaceRecognizer
 from immich_ml.models.ocr.detection import TextDetector
+from immich_ml.models.ocr.model import resolve_rapidocr_model
 from immich_ml.models.ocr.recognition import TextRecognizer
 from immich_ml.models.ocr.schemas import OcrOptions
-from immich_ml.schemas import ModelFormat, ModelPrecision, ModelTask, ModelType
+from immich_ml.schemas import ModelFormat, ModelPrecision, ModelSource, ModelTask, ModelType
 from immich_ml.sessions import ort as ort_module
 from immich_ml.sessions.ann import AnnSession
 from immich_ml.sessions.ort import OrtSession
@@ -1066,6 +1068,84 @@ class TestFaceRecognition:
 
 
 class TestOcr:
+    def test_registers_ppocrv6_medium_as_paddle(self) -> None:
+        assert get_model_source("PP-OCRv6_medium") == ModelSource.PADDLE
+
+    def test_resolves_ppocrv5_mobile(self) -> None:
+        version, model_type = resolve_rapidocr_model("PP-OCRv5_mobile")
+
+        assert version.value == "PP-OCRv5"
+        assert model_type.value == "mobile"
+
+    def test_resolves_ppocrv6_medium(self, mocker: MockerFixture) -> None:
+        version = mock.sentinel.ppocrv6
+        model_type = mock.sentinel.medium
+        mocker.patch("immich_ml.models.ocr.model.OCRVersion", {"PPOCRV6": version})
+        mocker.patch("immich_ml.models.ocr.model.RapidModelType", {"MEDIUM": model_type})
+
+        assert resolve_rapidocr_model("PP-OCRv6_medium") == (version, model_type)
+
+    def test_detection_download_uses_ppocrv6_medium(self, mocker: MockerFixture) -> None:
+        version = mock.sentinel.ppocrv6
+        model_type = mock.sentinel.medium
+        resolver = mocker.patch(
+            "immich_ml.models.ocr.detection.resolve_rapidocr_model", return_value=(version, model_type)
+        )
+        get_model_url = mocker.patch(
+            "immich_ml.models.ocr.detection.InferSession.get_model_url",
+            return_value={"model_dir": "https://example.invalid/det.onnx", "SHA256": "det-sha"},
+        )
+        download = mocker.patch("immich_ml.models.ocr.detection.DownloadFile.run")
+
+        detector = TextDetector("PP-OCRv6_medium", cache_dir="test_cache")
+        detector._download()
+
+        resolver.assert_called_once_with("PP-OCRv6_medium")
+        file_info = get_model_url.call_args.args[0]
+        assert file_info.ocr_version is version
+        assert file_info.model_type is model_type
+        assert file_info.task_type.value == "det"
+        download.assert_called_once()
+
+    def test_recognition_download_uses_ppocrv6_medium(self, mocker: MockerFixture) -> None:
+        version = mock.sentinel.ppocrv6
+        model_type = mock.sentinel.medium
+        resolver = mocker.patch(
+            "immich_ml.models.ocr.recognition.resolve_rapidocr_model", return_value=(version, model_type)
+        )
+        get_model_url = mocker.patch(
+            "immich_ml.models.ocr.recognition.InferSession.get_model_url",
+            return_value={"model_dir": "https://example.invalid/rec.onnx", "SHA256": "rec-sha"},
+        )
+        download = mocker.patch("immich_ml.models.ocr.recognition.DownloadFile.run")
+
+        recognizer = TextRecognizer("PP-OCRv6_medium", cache_dir="test_cache")
+        recognizer._download()
+
+        resolver.assert_called_once_with("PP-OCRv6_medium")
+        file_info = get_model_url.call_args.args[0]
+        assert file_info.ocr_version is version
+        assert file_info.model_type is model_type
+        assert file_info.task_type.value == "rec"
+        download.assert_called_once()
+
+    def test_ppocrv6_download_error_does_not_fallback(self, mocker: MockerFixture) -> None:
+        resolver = mocker.patch(
+            "immich_ml.models.ocr.detection.resolve_rapidocr_model",
+            return_value=(mock.sentinel.ppocrv6, mock.sentinel.medium),
+        )
+        mocker.patch(
+            "immich_ml.models.ocr.detection.InferSession.get_model_url",
+            side_effect=RuntimeError("v6 unavailable"),
+        )
+        download = mocker.patch("immich_ml.models.ocr.detection.DownloadFile.run")
+
+        with pytest.raises(RuntimeError, match="v6 unavailable"):
+            TextDetector("PP-OCRv6_medium", cache_dir="test_cache")._download()
+
+        resolver.assert_called_once_with("PP-OCRv6_medium")
+        download.assert_not_called()
+
     def test_set_det_min_score(self, path: mock.Mock) -> None:
         path.return_value.__truediv__.return_value.__truediv__.return_value.suffix = ".onnx"
 
@@ -1092,10 +1172,10 @@ class TestOcr:
 
         rapid_recognizer.assert_called_once_with(
             OcrOptions(
-              session=ort_session.return_value,
-              rec_batch_num=6,
-              rec_img_shape=(3, 48, 320),
-              model_root_dir=text_recognizer.cache_dir,
+                session=ort_session.return_value,
+                rec_batch_num=6,
+                rec_img_shape=(3, 48, 320),
+                model_root_dir=text_recognizer.cache_dir,
             )
         )
 
@@ -1110,10 +1190,10 @@ class TestOcr:
 
         rapid_recognizer.assert_called_once_with(
             OcrOptions(
-              session=ort_session.return_value,
-              rec_batch_num=4,
-              rec_img_shape=(3, 48, 320),
-              model_root_dir=text_recognizer.cache_dir,
+                session=ort_session.return_value,
+                rec_batch_num=4,
+                rec_img_shape=(3, 48, 320),
+                model_root_dir=text_recognizer.cache_dir,
             )
         )
 
@@ -1130,10 +1210,10 @@ class TestOcr:
 
         rapid_recognizer.assert_called_once_with(
             OcrOptions(
-              session=ort_session.return_value,
-              rec_batch_num=6,
-              rec_img_shape=(3, 48, 320),
-              model_root_dir=text_recognizer.cache_dir,
+                session=ort_session.return_value,
+                rec_batch_num=6,
+                rec_img_shape=(3, 48, 320),
+                model_root_dir=text_recognizer.cache_dir,
             )
         )
 
@@ -1178,9 +1258,7 @@ class TestCache:
         mocker.patch.object(settings, "ocr_model_override", "PP-OCRv6_medium")
         model_cache = ModelCache()
         monkeypatch.setattr("immich_ml.main.model_cache", model_cache)
-        preload = PreloadModelData(
-            ocr=OcrSettings(detection="PP-OCRv5_mobile", recognition="PP-OCRv5_server")
-        )
+        preload = PreloadModelData(ocr=OcrSettings(detection="PP-OCRv5_mobile", recognition="PP-OCRv5_server"))
 
         await preload_models(preload)
 
