@@ -5,6 +5,7 @@
 !.vscode/launch.json
 !.vscode/extensions.json
 .idea
+.worktrees/
 
 docker/upload
 docker/library
