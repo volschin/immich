@@ -177,7 +177,8 @@ ENV TRANSFORMERS_CACHE=/cache \
     PYTHONPATH=/usr/src \
     DEVICE=cuda \
     VIRTUAL_ENV=/opt/venv \
-    MACHINE_LEARNING_CACHE_FOLDER=/cache
+    MACHINE_LEARNING_CACHE_FOLDER=/cache \
+    MACHINE_LEARNING_OCR_MODEL_OVERRIDE=PP-OCRv6_medium
 
 # prevent core dumps
 RUN echo "hard core 0" >> /etc/security/limits.conf && \
@@ -196,6 +197,9 @@ COPY --from=builder /opt/venv /opt/venv
 #      so listing the providers alone is not a sufficient check.
 RUN python -c "\
 import ctypes, os, onnxruntime as ort; \
+from rapidocr.utils.typings import OCRVersion, ModelType; \
+assert OCRVersion['PPOCRV6'].value == 'PP-OCRv6', 'RapidOCR lacks PP-OCRv6 support'; \
+assert ModelType['MEDIUM'].value == 'medium', 'RapidOCR lacks the medium model type'; \
 ps = ort.get_available_providers(); \
 print(ort.__version__, ps); \
 assert 'CUDAExecutionProvider' in ps, 'CUDA EP missing — CPU onnxruntime is shadowing the GPU build'; \
