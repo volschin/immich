@@ -7,6 +7,7 @@ from aiocache.plugins import TimingPlugin
 from immich_ml.models import from_model_type
 from immich_ml.models.base import InferenceModel
 
+from ..config import settings
 from ..schemas import ModelTask, ModelType, has_profiling
 
 
@@ -38,6 +39,8 @@ class ModelCache:
     async def get(
         self, model_name: str, model_type: ModelType, model_task: ModelTask, **model_kwargs: Any
     ) -> InferenceModel:
+        if model_task == ModelTask.OCR and settings.ocr_model_override is not None:
+            model_name = settings.ocr_model_override
         key = f"{model_name}{model_type}{model_task}"
 
         async with OptimisticLock(self.cache, key) as lock:

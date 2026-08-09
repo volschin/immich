@@ -15,10 +15,11 @@ import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from PIL import Image
+from pydantic import ValidationError
 from pytest import MonkeyPatch
 from pytest_mock import MockerFixture
 
-from immich_ml.config import MaxBatchSize, Settings, settings
+from immich_ml.config import MaxBatchSize, OcrSettings, PreloadModelData, Settings, settings
 from immich_ml.main import load, preload_models
 from immich_ml.models.base import InferenceModel
 from immich_ml.models.cache import ModelCache
@@ -49,6 +50,17 @@ class FakeLock:
 
 
 class TestBase:
+    def test_sets_ocr_model_override(self, monkeypatch: MonkeyPatch) -> None:
+        monkeypatch.setenv("MACHINE_LEARNING_OCR_MODEL_OVERRIDE", "PP-OCRv6_medium")
+
+        assert Settings().ocr_model_override == "PP-OCRv6_medium"
+
+    def test_rejects_unknown_ocr_model_override(self, monkeypatch: MonkeyPatch) -> None:
+        monkeypatch.setenv("MACHINE_LEARNING_OCR_MODEL_OVERRIDE", "PP-OCRv5_mobile")
+
+        with pytest.raises(ValidationError):
+            Settings()
+
     def test_sets_default_worker_timeout(self, monkeypatch: MonkeyPatch) -> None:
         monkeypatch.delenv("DEVICE", raising=False)
         monkeypatch.delenv("MACHINE_LEARNING_WORKER_TIMEOUT", raising=False)
@@ -1128,6 +1140,58 @@ class TestOcr:
 
 @pytest.mark.asyncio
 class TestCache:
+    async def test_ocr_override_uses_one_canonical_cache_entry(
+        self, mock_get_model: mock.Mock, mocker: MockerFixture
+    ) -> None:
+        mocker.patch.object(settings, "ocr_model_override", "PP-OCRv6_medium")
+        model_cache = ModelCache()
+
+        await model_cache.get("PP-OCRv5_mobile", ModelType.RECOGNITION, ModelTask.OCR)
+        await model_cache.get("PP-OCRv5_server", ModelType.RECOGNITION, ModelTask.OCR)
+
+        assert len(model_cache.cache._cache) == 1
+        mock_get_model.assert_called_once_with("PP-OCRv6_medium", ModelType.RECOGNITION, ModelTask.OCR)
+
+    async def test_ocr_without_override_keeps_requested_model(
+        self, mock_get_model: mock.Mock, mocker: MockerFixture
+    ) -> None:
+        mocker.patch.object(settings, "ocr_model_override", None)
+        model_cache = ModelCache()
+
+        await model_cache.get("PP-OCRv5_mobile", ModelType.DETECTION, ModelTask.OCR)
+
+        mock_get_model.assert_called_once_with("PP-OCRv5_mobile", ModelType.DETECTION, ModelTask.OCR)
+
+    async def test_ocr_override_does_not_change_non_ocr_models(
+        self, mock_get_model: mock.Mock, mocker: MockerFixture
+    ) -> None:
+        mocker.patch.object(settings, "ocr_model_override", "PP-OCRv6_medium")
+        model_cache = ModelCache()
+
+        await model_cache.get("ViT-B-32__openai", ModelType.VISUAL, ModelTask.SEARCH)
+
+        mock_get_model.assert_called_once_with("ViT-B-32__openai", ModelType.VISUAL, ModelTask.SEARCH)
+
+    async def test_preloaded_ocr_uses_override(
+        self, monkeypatch: MonkeyPatch, mock_get_model: mock.Mock, mocker: MockerFixture
+    ) -> None:
+        mocker.patch.object(settings, "ocr_model_override", "PP-OCRv6_medium")
+        model_cache = ModelCache()
+        monkeypatch.setattr("immich_ml.main.model_cache", model_cache)
+        preload = PreloadModelData(
+            ocr=OcrSettings(detection="PP-OCRv5_mobile", recognition="PP-OCRv5_server")
+        )
+
+        await preload_models(preload)
+
+        mock_get_model.assert_has_calls(
+            [
+                mock.call("PP-OCRv6_medium", ModelType.DETECTION, ModelTask.OCR),
+                mock.call("PP-OCRv6_medium", ModelType.RECOGNITION, ModelTask.OCR),
+            ],
+            any_order=True,
+        )
+
     async def test_caches(self, mock_get_model: mock.Mock) -> None:
         model_cache = ModelCache()
         await model_cache.get("test_model_name", ModelType.RECOGNITION, ModelTask.FACIAL_RECOGNITION)
