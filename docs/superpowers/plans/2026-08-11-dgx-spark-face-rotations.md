@@ -980,6 +980,7 @@ from immich_ml.schemas import FaceDetectionOutput
 
 CORPUS_ANGLES = (0, 30, 45, 60, 90, 135, 180, 270)
 NEGATIVE_ANGLES = (0, 90, 180, 270)
+EXPECTED_PROVIDER = "CUDAExecutionProvider"
 
 
 def cosine_distance(left: np.ndarray, right: np.ndarray) -> float:
@@ -1050,12 +1051,12 @@ def cuda_process_memory_mib() -> int | None:
     return None
 
 
-def cuda_gate(provider_sets: list[list[str]], expected: str, memory_mib: int | None) -> bool:
+def cuda_gate(provider_sets: list[list[str]], memory_mib: int | None) -> bool:
     return bool(
         memory_mib is not None
         and memory_mib > 0
-        and provider_sets
-        and all(providers and providers[0] == expected for providers in provider_sets)
+        and len(provider_sets) == 2
+        and all(providers and providers[0] == EXPECTED_PROVIDER for providers in provider_sets)
     )
 
 
