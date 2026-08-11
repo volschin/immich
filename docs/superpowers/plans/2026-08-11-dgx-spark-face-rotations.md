@@ -1107,6 +1107,8 @@ def rotated_image(image: Image.Image, angle: int) -> Image.Image:
 
 Require exactly 10 images under `positive/` and 10 under `negative/`. Reject an upright positive source unless baseline returns exactly one face; this keeps ground truth unambiguous without committing annotations.
 
+Die Provenienzprüfung bleibt verhältnismäßig: Vor und nach der Messung werden die Mitgliedschaft und der Inhalt des gewöhnlich verwendeten Korpus sowie die normalerweise geladenen Modelldateien verglichen. Nicht erforderlich sind adversariale Same-User-Swap-/Restore-Garantien, Symlink-/Inode-Garantien, Garantien gegen Concurrent Writer oder benutzerdefinierte byte-backed-Session-Garantien.
+
 - [ ] **Step 5: Implement the unchanged-runtime A/B loop**
 
 Create one `FaceDetector(args.model)` and one `FaceRecognizer(args.model)`, load them once, and freeze the model hashes before measurement. For every positive source:
@@ -1120,6 +1122,8 @@ Create one `FaceDetector(args.model)` and one `FaceRecognizer(args.model)`, load
 7. record detection count, recovered identity at `distance <= maxDistance`, nearest distance, elapsed detector/total time, and only aggregate merge statistics.
 
 For negatives, record only detection counts and timings for baseline and candidate. Restore the original `settings.face_rotations` value in `finally`.
+
+Nach Abschluss der vollständigen Messschleife werden die Providerlisten beider geladenen ONNX-Runtime-Sessions erneut gelesen. `cuda_used` ist nur dann `true`, wenn beide Listen `CUDAExecutionProvider` an erster Stelle enthalten und der aktuelle Qualifikationsprozess positive GPU-Speicherbelegung hatte. Die normale Immich-ORT-CPU-Fallback-Kette wird nicht deaktiviert oder durch einen künstlichen CUDA-Zwang ersetzt; ein finaler CPU-only-Providerzustand ist ein gültiger, aber `ineligible`-Lauf.
 
 The result object must contain:
 

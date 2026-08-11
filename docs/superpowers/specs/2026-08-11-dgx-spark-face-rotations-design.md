@@ -209,6 +209,8 @@ Der minimale Korpus besteht aus:
 
 Die privaten Dateien bleiben außerhalb des Repositorys in einem nur für den ausführenden Benutzer lesbaren Verzeichnis. Repository-sicher sind ausschließlich Dateihashes, aggregierte Metriken, Kandidatenidentitäten und die Gate-Entscheidung.
 
+Die Provenienzprüfung bleibt verhältnismäßig: Vor und nach der Messung werden die Mitgliedschaft und der Inhalt des gewöhnlich verwendeten Korpus sowie die normalerweise geladenen Modelldateien verglichen. Nicht erforderlich sind adversariale Same-User-Swap-/Restore-Garantien, Symlink-/Inode-Garantien, Garantien gegen Concurrent Writer oder benutzerdefinierte byte-backed-Session-Garantien.
+
 Die positiven Ausgangsbilder werden mit fest dokumentierter Rotationsinterpolation, Randbehandlung und Kodierung in 0, 30, 45, 60, 90, 135, 180 und 270 Grad erzeugt. Die Negativkontrolle wird bei 0, 90, 180 und 270 Grad ausgewertet. Baseline und Kandidat verwenden dieselben Dateien, dieselbe Reihenfolge, dasselbe `antelopev2`, denselben `minScore`, dieselbe Runtime und denselben Provider. Das einzige beabsichtigte Delta ist `face_rotations`.
 
 ## Qualifikationsgates
@@ -225,8 +227,8 @@ Der Kandidat ist nur qualifiziert, wenn:
 - die Negativkontrolle nicht mehr False Positives als die Baseline erzeugt,
 - jeder ausschließlich durch Rotation gefundene positive Treffer ein Embedding innerhalb des live konfigurierten `maxDistance` zur aufrechten Referenz erzeugt,
 - der mediane Embedding-Abstand gemeinsamer Treffer zur aufrechten Referenz in keiner Winkelgruppe schlechter als bei der Baseline ist,
-- kein Requestfehler, OOM, Containerneustart oder CPU-Fallback auftritt und
-- ONNX Runtime während der repräsentativen Last nachweislich CUDA verwendet.
+- kein Requestfehler, OOM oder Containerneustart auftritt und
+- `cuda_used` nur dann `true` ist, wenn beide geladenen ONNX-Runtime-Sessions nach Abschluss der vollständigen Messschleife `CUDAExecutionProvider` an erster Stelle melden und der aktuelle Qualifikationsprozess positive GPU-Speicherbelegung hat. Die normale ONNX-Runtime-CPU-Fallback-Kette von Immich bleibt erlaubt; ein abschließender CPU-Providerzustand ist ein gültiger, aber nicht berechtigender Kandidatenlauf (`ineligible`), keine ungültige Messung.
 
 Ein Fehler in einem harten Gate macht den eingefrorenen Kandidaten für den Produktiv-Canary ungeeignet. Einzelne fehlende Performancekollektoren dürfen ausschließlich ihre jeweilige Metrik ungültig machen, nicht nachträglich Qualitätsgates relativieren.
 
@@ -305,7 +307,8 @@ Der Canary oder Bestandslauf wird gestoppt, wenn mindestens eine der folgenden B
 - falsche Personenzuordnungen bei den kontrollierten Bildern,
 - ein Anstieg offensichtlicher False Positives,
 - wiederholte ML- oder Queue-Fehler,
-- OOM, CPU-Fallback oder Containerneustarts oder
+- OOM oder Containerneustarts,
+- fehlender finaler CUDA-Nachweis nach der vollständigen Messschleife oder ein nicht erklärter finaler CPU-only-Providerzustand oder
 - eine nicht erklärte Abweichung von Modell-, Image- oder Konfigurationsidentität.
 
 Die unmittelbare Reaktion ist:
