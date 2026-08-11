@@ -1,8 +1,13 @@
+from types import SimpleNamespace
+from unittest import mock
+
 import numpy as np
 import pytest
+from PIL import Image
 from pytest import MonkeyPatch
+from pytest_mock import MockerFixture
 
-from immich_ml.config import Settings
+from immich_ml.config import Settings, settings
 from immich_ml.models.facial_recognition._rotation import (
     OrientedDetections,
     RotationAngle,
@@ -13,6 +18,22 @@ from immich_ml.models.facial_recognition._rotation import (
     residual_eye_roll,
     rotate_image,
 )
+from immich_ml.models.facial_recognition.detection import FaceDetector
+
+
+def empty_scrfd_heads() -> list[np.ndarray]:
+    counts = [(640 // stride) ** 2 * 2 for stride in (8, 16, 32)]
+    return [np.zeros((count, channels), dtype=np.float32) for channels in (1, 4, 10) for count in counts]
+
+
+def detector_with_session(mocker: MockerFixture) -> tuple[FaceDetector, mock.Mock]:
+    mocker.patch.object(FaceDetector, "load")
+    detector = FaceDetector("antelopev2", cache_dir="test_cache")
+    session = mock.Mock()
+    session.get_inputs.return_value = [SimpleNamespace(name="input.1")]
+    session.run.return_value = empty_scrfd_heads()
+    detector.session = session
+    return detector, session
 
 
 def oriented(
@@ -48,6 +69,48 @@ class TestFaceRotationSettings:
         monkeypatch.setenv("MACHINE_LEARNING_FACE_ROTATIONS", "false")
 
         assert Settings().face_rotations is False
+
+
+class TestFaceRotationDetector:
+    def test_disabled_path_runs_session_once(self, mocker: MockerFixture) -> None:
+        mocker.patch.object(settings, "face_rotations", False)
+        detector, session = detector_with_session(mocker)
+
+        result = detector.predict(Image.new("RGB", (320, 240)), minScore=0.7)
+
+        assert session.run.call_count == 1
+        assert result["boxes"].shape == (0, 4)
+
+    def test_enabled_path_runs_all_four_orientations(self, mocker: MockerFixture) -> None:
+        mocker.patch.object(settings, "face_rotations", True)
+        detector, session = detector_with_session(mocker)
+
+        result = detector.predict(Image.new("RGB", (320, 240)), minScore=0.7)
+
+        assert session.run.call_count == 4
+        assert result["boxes"].shape == (0, 4)
+
+    def test_enabled_path_decodes_input_once(self, mocker: MockerFixture) -> None:
+        mocker.patch.object(settings, "face_rotations", True)
+        decode = mocker.patch(
+            "immich_ml.models.facial_recognition.detection.decode_pil",
+            return_value=Image.new("RGB", (320, 240)),
+        )
+        detector, _ = detector_with_session(mocker)
+
+        detector.predict(b"image", minScore=0.7)
+
+        decode.assert_called_once_with(b"image")
+
+    def test_rotated_inference_error_has_no_baseline_fallback(self, mocker: MockerFixture) -> None:
+        mocker.patch.object(settings, "face_rotations", True)
+        detector, session = detector_with_session(mocker)
+        session.run.side_effect = [empty_scrfd_heads(), empty_scrfd_heads(), RuntimeError("rotation failed")]
+
+        with pytest.raises(RuntimeError, match="rotation failed"):
+            detector.predict(Image.new("RGB", (320, 240)), minScore=0.7)
+
+        assert session.run.call_count == 3
 
 
 class TestFaceRotationGeometry:
