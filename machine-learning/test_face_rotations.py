@@ -214,14 +214,13 @@ def test_public_result_rejects_sensitive_keys_inside_tuple() -> None:
 
 @pytest.mark.parametrize("memory", [None, 0])
 def test_cuda_gate_requires_positive_current_process_allocation(memory: int | None) -> None:
-    assert cuda_gate([["CUDAExecutionProvider"]], "CUDAExecutionProvider", memory) is False
+    assert cuda_gate([["CUDAExecutionProvider"]], memory) is False
 
 
-def test_cuda_gate_requires_expected_provider_first_for_both_models() -> None:
+def test_cuda_gate_requires_cuda_provider_first_for_both_models() -> None:
     assert (
         cuda_gate(
             [["CUDAExecutionProvider", "CPUExecutionProvider"], ["CPUExecutionProvider"]],
-            "CUDAExecutionProvider",
             1024,
         )
         is False
@@ -232,11 +231,34 @@ def test_cuda_gate_accepts_two_effective_cuda_sessions_with_positive_memory() ->
     assert (
         cuda_gate(
             [["CUDAExecutionProvider", "CPUExecutionProvider"], ["CUDAExecutionProvider"]],
-            "CUDAExecutionProvider",
             1024,
         )
         is True
     )
+
+
+def test_cuda_gate_never_accepts_cpu_first_with_positive_memory() -> None:
+    assert cuda_gate([["CPUExecutionProvider"], ["CPUExecutionProvider"]], 1024) is False
+
+
+def test_cli_rejects_configurable_expected_provider(tmp_path: Path) -> None:
+    with pytest.raises(SystemExit) as raised:
+        qualification_cli.parse_arguments(
+            [
+                "--corpus",
+                str(tmp_path / "corpus"),
+                "--output",
+                str(tmp_path / "result.json"),
+                "--min-score",
+                "0.7",
+                "--max-distance",
+                "0.6",
+                "--expected-provider",
+                "CPUExecutionProvider",
+            ]
+        )
+
+    assert raised.value.code == 2
 
 
 def test_cuda_process_memory_uses_only_current_pid(mocker: MockerFixture) -> None:
@@ -494,7 +516,6 @@ def qualification_fixture(
         model="antelopev2",
         min_score=0.7,
         max_distance=0.6,
-        expected_provider="CUDAExecutionProvider",
     )
     return args, QualificationDetector(detection_model), QualificationRecognizer(recognition_model)
 
@@ -567,7 +588,9 @@ def test_post_loop_effective_provider_state_controls_cuda_gate(tmp_path: Path) -
     )
 
     assert cast(dict[str, bool], result["gates"])["cuda_used"] is False
-    assert cast(dict[str, object], result["provider"])["detection"] == ["CPUExecutionProvider"]
+    provider = cast(dict[str, object], result["provider"])
+    assert provider["expected"] == "CUDAExecutionProvider"
+    assert provider["detection"] == ["CPUExecutionProvider"]
 
 
 def test_model_mutation_makes_qualification_invalid(tmp_path: Path) -> None:

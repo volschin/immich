@@ -30,6 +30,7 @@ CORPUS_ANGLES = (0, 30, 45, 60, 90, 135, 180, 270)
 NEGATIVE_ANGLES = (0, 90, 180, 270)
 EXPECTED_POSITIVE_COUNT = 10
 EXPECTED_NEGATIVE_COUNT = 10
+EXPECTED_PROVIDER = "CUDAExecutionProvider"
 
 JsonObject: TypeAlias = dict[str, object]
 
@@ -41,7 +42,6 @@ class QualificationArguments:
     model: str
     min_score: float
     max_distance: float
-    expected_provider: str
 
 
 @dataclass(frozen=True)
@@ -160,12 +160,12 @@ def cuda_process_memory_mib() -> int | None:
     return None
 
 
-def cuda_gate(provider_sets: list[list[str]], expected: str, memory_mib: int | None) -> bool:
+def cuda_gate(provider_sets: list[list[str]], memory_mib: int | None) -> bool:
     return bool(
         memory_mib is not None
         and memory_mib > 0
         and len(provider_sets) == 2
-        and all(providers and providers[0] == expected for providers in provider_sets)
+        and all(providers and providers[0] == EXPECTED_PROVIDER for providers in provider_sets)
     )
 
 
@@ -256,8 +256,6 @@ def _validate_arguments(args: QualificationArguments) -> None:
         raise ValueError("minScore must be finite and between 0 and 1")
     if not math.isfinite(args.max_distance) or args.max_distance < 0.0:
         raise ValueError("maxDistance must be finite and non-negative")
-    if not args.expected_provider:
-        raise ValueError("Expected provider must be non-empty")
 
 
 def _effective_providers(model: object) -> list[str]:
@@ -475,7 +473,6 @@ def _qualification_gates(
     *,
     baseline_reproduced: bool,
     providers: list[list[str]],
-    expected_provider: str,
     memory_mib: int | None,
     max_distance: float,
 ) -> dict[str, bool]:
@@ -509,7 +506,7 @@ def _qualification_gates(
             distance <= max_distance for distance in candidate_only_distances
         ),
         "runtime_stable": True,
-        "cuda_used": cuda_gate(providers, expected_provider, memory_mib),
+        "cuda_used": cuda_gate(providers, memory_mib),
     }
 
 
@@ -646,7 +643,6 @@ def run_qualification(
             negatives,
             baseline_reproduced=baseline_reproduced,
             providers=provider_sets,
-            expected_provider=args.expected_provider,
             memory_mib=memory_mib,
             max_distance=args.max_distance,
         )
@@ -661,7 +657,7 @@ def run_qualification(
             "file_sha256": sorted(digest for _, digest in input_identity),
             "artifact_sha256": {"detection": detection_hash, "recognition": recognition_hash},
             "provider": {
-                "expected": args.expected_provider,
+                "expected": EXPECTED_PROVIDER,
                 "detection": final_detection_providers,
                 "recognition": final_recognition_providers,
             },
@@ -699,7 +695,6 @@ def parse_arguments(argv: Sequence[str] | None = None) -> QualificationArguments
     parser.add_argument("--model", default="antelopev2")
     parser.add_argument("--min-score", type=float, required=True)
     parser.add_argument("--max-distance", type=float, required=True)
-    parser.add_argument("--expected-provider", default="CUDAExecutionProvider")
     namespace = parser.parse_args(argv)
     return QualificationArguments(
         corpus=cast(Path, namespace.corpus),
@@ -707,7 +702,6 @@ def parse_arguments(argv: Sequence[str] | None = None) -> QualificationArguments
         model=cast(str, namespace.model),
         min_score=cast(float, namespace.min_score),
         max_distance=cast(float, namespace.max_distance),
-        expected_provider=cast(str, namespace.expected_provider),
     )
 
 

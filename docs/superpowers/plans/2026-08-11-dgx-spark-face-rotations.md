@@ -1123,7 +1123,7 @@ Create one `FaceDetector(args.model)` and one `FaceRecognizer(args.model)`, load
 
 For negatives, record only detection counts and timings for baseline and candidate. Restore the original `settings.face_rotations` value in `finally`.
 
-Nach Abschluss der vollständigen Messschleife werden die Providerlisten beider geladenen ONNX-Runtime-Sessions erneut gelesen. `cuda_used` ist nur dann `true`, wenn beide Listen `CUDAExecutionProvider` an erster Stelle enthalten und der aktuelle Qualifikationsprozess positive GPU-Speicherbelegung hatte. Die normale Immich-ORT-CPU-Fallback-Kette wird nicht deaktiviert oder durch einen künstlichen CUDA-Zwang ersetzt; ein finaler CPU-only-Providerzustand ist ein gültiger, aber `ineligible`-Lauf.
+Nach Abschluss der vollständigen Messschleife werden die Providerlisten beider geladenen ONNX-Runtime-Sessions erneut gelesen. Der erwartete Provider ist intern fest als `EXPECTED_PROVIDER = "CUDAExecutionProvider"` definiert und nicht per CLI konfigurierbar. `cuda_used` ist nur dann `true`, wenn beide Listen diesen Provider an erster Stelle enthalten und der aktuelle Qualifikationsprozess positive GPU-Speicherbelegung hatte. Die normale Immich-ORT-CPU-Fallback-Kette wird nicht deaktiviert oder durch einen künstlichen CUDA-Zwang ersetzt; ein finaler CPU-only-Providerzustand ist ein gültiger, aber `ineligible`-Lauf.
 
 The result object must contain:
 
@@ -1160,7 +1160,6 @@ parser.add_argument("--output", type=Path, required=True)
 parser.add_argument("--model", default="antelopev2")
 parser.add_argument("--min-score", type=float, required=True)
 parser.add_argument("--max-distance", type=float, required=True)
-parser.add_argument("--expected-provider", default="CUDAExecutionProvider")
 ```
 
 Require the corpus directory and output parent to be mode `0700`. Validate and write the result atomically with:
@@ -1273,18 +1272,21 @@ def test_public_result_rejects_sensitive_keys(sensitive: str) -> None:
 
 @pytest.mark.parametrize("memory", [None, 0])
 def test_cuda_gate_requires_positive_current_process_allocation(memory: int | None) -> None:
-    assert cuda_gate([["CUDAExecutionProvider"]], "CUDAExecutionProvider", memory) is False
+    assert cuda_gate([["CUDAExecutionProvider"]], memory) is False
 
 
-def test_cuda_gate_requires_expected_provider_first_for_both_models() -> None:
+def test_cuda_gate_requires_cuda_provider_first_for_both_models() -> None:
     assert (
         cuda_gate(
             [["CUDAExecutionProvider", "CPUExecutionProvider"], ["CPUExecutionProvider"]],
-            "CUDAExecutionProvider",
             1024,
         )
         is False
     )
+
+
+def test_cuda_gate_never_accepts_cpu_first_with_positive_memory() -> None:
+    assert cuda_gate([["CPUExecutionProvider"], ["CPUExecutionProvider"]], 1024) is False
 
 
 def test_gate_set_rejects_missing_or_additional_key() -> None:
@@ -1436,8 +1438,7 @@ if uv run python qualify_face_rotations.py \
     --output "$face_corpus_dir/result.json" \
     --model antelopev2 \
     --min-score 0.7 \
-    --max-distance 0.5 \
-    --expected-provider CUDAExecutionProvider; then
+    --max-distance 0.5; then
   qualification_status=0
 else
   qualification_status=$?
