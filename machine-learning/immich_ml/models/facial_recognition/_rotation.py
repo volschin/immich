@@ -1,10 +1,38 @@
+from dataclasses import dataclass
 from typing import Literal, cast
 
 import numpy as np
 from numpy.typing import NDArray
 
+from immich_ml.schemas import FaceDetectionOutput
+
+from ._ops import nms
+
 RotationAngle = Literal[0, 90, 180, 270]
 ROTATION_ANGLES: tuple[RotationAngle, ...] = (0, 90, 180, 270)
+
+
+@dataclass(frozen=True)
+class OrientedDetections:
+    angle: RotationAngle
+    boxes: NDArray[np.float32]
+    scores: NDArray[np.float32]
+    landmarks: NDArray[np.float32]
+    residual_rolls: NDArray[np.float32]
+
+
+@dataclass(frozen=True)
+class RotationMergeStats:
+    selected_angles: tuple[RotationAngle, ...]
+    safe_matches: int
+    ambiguous_suppressed: int
+    independent_faces: int
+
+
+@dataclass(frozen=True)
+class RotationMergeResult:
+    faces: FaceDetectionOutput
+    stats: RotationMergeStats
 
 
 def rotate_image(image: NDArray[np.uint8], angle: RotationAngle) -> NDArray[np.uint8]:
@@ -55,4 +83,173 @@ def residual_eye_roll(landmarks: NDArray[np.float32]) -> NDArray[np.float32]:
     return cast(
         NDArray[np.float32],
         np.abs(np.degrees(np.arctan2(delta[:, 1], delta[:, 0]))).astype(np.float32),
+    )
+
+
+def validate_detections(result: OrientedDetections) -> None:
+    count = len(result.scores)
+    if (
+        result.boxes.shape != (count, 4)
+        or result.scores.shape != (count,)
+        or result.landmarks.shape != (count, 5, 2)
+        or result.residual_rolls.shape != (count,)
+    ):
+        raise ValueError("Mismatched face detection arrays")
+
+
+def detections_to_original(
+    faces: FaceDetectionOutput, angle: RotationAngle, *, width: int, height: int
+) -> OrientedDetections:
+    count = len(faces["scores"])
+    if (
+        faces["boxes"].shape != (count, 4)
+        or faces["scores"].shape != (count,)
+        or faces["landmarks"].shape != (count, 5, 2)
+    ):
+        raise ValueError("Mismatched face detection arrays")
+
+    result = OrientedDetections(
+        angle=angle,
+        boxes=boxes_to_original(faces["boxes"], angle, width=width, height=height),
+        scores=faces["scores"].copy(),
+        landmarks=points_to_original(faces["landmarks"], angle, width=width, height=height),
+        residual_rolls=residual_eye_roll(faces["landmarks"]),
+    )
+    validate_detections(result)
+    return result
+
+
+def box_iou(left: NDArray[np.float32], right: NDArray[np.float32]) -> float:
+    x1, y1 = max(float(left[0]), float(right[0])), max(float(left[1]), float(right[1]))
+    x2, y2 = min(float(left[2]), float(right[2])), min(float(left[3]), float(right[3]))
+    intersection = max(0.0, x2 - x1) * max(0.0, y2 - y1)
+    left_area = max(0.0, float(left[2] - left[0])) * max(0.0, float(left[3] - left[1]))
+    right_area = max(0.0, float(right[2] - right[0])) * max(0.0, float(right[3] - right[1]))
+    union = left_area + right_area - intersection
+    return intersection / union if union > 0.0 else 0.0
+
+
+def center(box: NDArray[np.float32]) -> tuple[float, float]:
+    return (float(box[0] + box[2]) / 2.0, float(box[1] + box[3]) / 2.0)
+
+
+def contains(box: NDArray[np.float32], point: tuple[float, float]) -> bool:
+    return float(box[0]) <= point[0] <= float(box[2]) and float(box[1]) <= point[1] <= float(box[3])
+
+
+def mutually_contains_centers(left: NDArray[np.float32], right: NDArray[np.float32]) -> bool:
+    return contains(left, center(right)) and contains(right, center(left))
+
+
+def merge_rotated_detections(results: list[OrientedDetections]) -> RotationMergeResult:
+    for result in results:
+        validate_detections(result)
+
+    baselines = [result for result in results if result.angle == 0]
+    if len(baselines) != 1:
+        raise ValueError("Rotation results require a 0-degree baseline")
+    baseline = baselines[0]
+
+    groups: dict[int, list[tuple[OrientedDetections, int]]] = {
+        index: [(baseline, index)] for index in range(len(baseline.scores))
+    }
+    pairs: list[tuple[float, float, int, int, int, int]] = []
+    for result_index, result in enumerate(results):
+        if result.angle == 0:
+            continue
+        for candidate_index in range(len(result.scores)):
+            for baseline_index in range(len(baseline.scores)):
+                overlap = box_iou(baseline.boxes[baseline_index], result.boxes[candidate_index])
+                if overlap > 0.5:
+                    pairs.append(
+                        (
+                            -overlap,
+                            -float(result.scores[candidate_index]),
+                            ROTATION_ANGLES.index(result.angle),
+                            baseline_index,
+                            result_index,
+                            candidate_index,
+                        )
+                    )
+
+    assigned: set[tuple[int, int]] = set()
+    for _, _, _, baseline_index, result_index, candidate_index in sorted(pairs):
+        key = (result_index, candidate_index)
+        if key in assigned:
+            continue
+        groups[baseline_index].append((results[result_index], candidate_index))
+        assigned.add(key)
+
+    output_boxes: list[NDArray[np.float32]] = []
+    output_scores: list[np.float32] = []
+    output_landmarks: list[NDArray[np.float32]] = []
+    selected_angles: list[RotationAngle] = []
+    for baseline_index, group in groups.items():
+        selected, selected_index = max(
+            group,
+            key=lambda item: (
+                float(item[0].scores[item[1]]),
+                -abs(float(item[0].residual_rolls[item[1]])),
+                -ROTATION_ANGLES.index(item[0].angle),
+            ),
+        )
+        output_boxes.append(baseline.boxes[baseline_index].copy())
+        output_scores.append(selected.scores[selected_index])
+        output_landmarks.append(selected.landmarks[selected_index].copy())
+        selected_angles.append(selected.angle)
+
+    independent: list[tuple[OrientedDetections, int]] = []
+    ambiguous_suppressed = 0
+    for result_index, result in enumerate(results):
+        if result.angle == 0:
+            continue
+        for candidate_index in range(len(result.scores)):
+            if (result_index, candidate_index) in assigned:
+                continue
+            candidate_box = result.boxes[candidate_index]
+            if any(mutually_contains_centers(box, candidate_box) for box in baseline.boxes):
+                ambiguous_suppressed += 1
+            else:
+                independent.append((result, candidate_index))
+
+    independent.sort(
+        key=lambda item: (
+            -float(item[0].scores[item[1]]),
+            ROTATION_ANGLES.index(item[0].angle),
+            item[1],
+        )
+    )
+    if independent:
+        independent_boxes = np.stack([result.boxes[index] for result, index in independent]).astype(
+            np.float32, copy=False
+        )
+        independent_scores = np.asarray([result.scores[index] for result, index in independent], dtype=np.float32)
+        for keep_index in nms(independent_boxes, independent_scores):
+            result, candidate_index = independent[int(keep_index)]
+            output_boxes.append(result.boxes[candidate_index].copy())
+            output_scores.append(result.scores[candidate_index])
+            output_landmarks.append(result.landmarks[candidate_index].copy())
+            selected_angles.append(result.angle)
+
+    if output_boxes:
+        faces: FaceDetectionOutput = {
+            "boxes": np.stack(output_boxes).astype(np.float32, copy=False),
+            "scores": np.asarray(output_scores, dtype=np.float32),
+            "landmarks": np.stack(output_landmarks).astype(np.float32, copy=False),
+        }
+    else:
+        faces = {
+            "boxes": np.empty((0, 4), dtype=np.float32),
+            "scores": np.empty((0,), dtype=np.float32),
+            "landmarks": np.empty((0, 5, 2), dtype=np.float32),
+        }
+
+    return RotationMergeResult(
+        faces=faces,
+        stats=RotationMergeStats(
+            selected_angles=tuple(selected_angles),
+            safe_matches=len(assigned),
+            ambiguous_suppressed=ambiguous_suppressed,
+            independent_faces=len(output_boxes) - len(baseline.scores),
+        ),
     )
