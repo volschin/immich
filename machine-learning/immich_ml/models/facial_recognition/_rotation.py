@@ -32,6 +32,8 @@ def points_to_original(
 def boxes_to_original(
     boxes: NDArray[np.float32], angle: RotationAngle, *, width: int, height: int
 ) -> NDArray[np.float32]:
+    if not np.isfinite(boxes).all():
+        raise ValueError("Rotated face coordinates must be finite")
     if boxes.shape[0] == 0:
         return boxes.copy()
     left, top, right, bottom = boxes.T
@@ -47,6 +49,8 @@ def boxes_to_original(
 
 
 def residual_eye_roll(landmarks: NDArray[np.float32]) -> NDArray[np.float32]:
+    if not np.isfinite(landmarks).all():
+        raise ValueError("Rotated face coordinates must be finite")
     delta = landmarks[:, 1] - landmarks[:, 0]
     return cast(
         NDArray[np.float32],

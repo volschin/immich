@@ -46,12 +46,30 @@ class TestFaceRotationGeometry:
 
         assert np.array_equal(result, np.array([expected], dtype=np.float32))
 
-    def test_maps_box_corners_to_original(self) -> None:
-        rotated = np.array([[20.0, 70.0, 40.0, 110.0]], dtype=np.float32)
+    @pytest.mark.parametrize(
+        ("angle", "width", "height", "rotated", "expected"),
+        [
+            (0, 120, 80, [10.0, 20.0, 50.0, 40.0], [10.0, 20.0, 50.0, 40.0]),
+            (90, 120, 80, [20.0, 70.0, 40.0, 110.0], [10.0, 20.0, 50.0, 40.0]),
+            (180, 120, 80, [70.0, 40.0, 110.0, 60.0], [10.0, 20.0, 50.0, 40.0]),
+            (270, 120, 80, [40.0, 10.0, 60.0, 50.0], [10.0, 20.0, 50.0, 40.0]),
+            (0, 80, 120, [15.0, 30.0, 60.0, 90.0], [15.0, 30.0, 60.0, 90.0]),
+            (90, 80, 120, [30.0, 20.0, 90.0, 65.0], [15.0, 30.0, 60.0, 90.0]),
+            (180, 80, 120, [20.0, 30.0, 65.0, 90.0], [15.0, 30.0, 60.0, 90.0]),
+            (270, 80, 120, [30.0, 15.0, 90.0, 60.0], [15.0, 30.0, 60.0, 90.0]),
+        ],
+    )
+    def test_maps_continuous_box_edges_to_original(
+        self,
+        angle: RotationAngle,
+        width: int,
+        height: int,
+        rotated: list[float],
+        expected: list[float],
+    ) -> None:
+        result = boxes_to_original(np.array([rotated], dtype=np.float32), angle, width=width, height=height)
 
-        result = boxes_to_original(rotated, 90, width=120, height=80)
-
-        assert np.array_equal(result, np.array([[10.0, 20.0, 50.0, 40.0]], dtype=np.float32))
+        assert np.array_equal(result, np.array([expected], dtype=np.float32))
 
     @pytest.mark.parametrize(("width", "height"), [(120, 80), (80, 120)])
     @pytest.mark.parametrize("angle", [0, 90, 180, 270])
@@ -95,7 +113,24 @@ class TestFaceRotationGeometry:
         with pytest.raises(ValueError, match="finite"):
             points_to_original(np.array([[np.nan, 2.0]], dtype=np.float32), 90, width=120, height=80)
 
+    @pytest.mark.parametrize("invalid_value", [np.nan, np.inf])
+    def test_rejects_non_finite_transformed_boxes(self, invalid_value: float) -> None:
+        boxes = np.array([[10.0, 20.0, invalid_value, 40.0]], dtype=np.float32)
+
+        with pytest.raises(ValueError, match="finite"):
+            boxes_to_original(boxes, 90, width=120, height=80)
+
     def test_measures_eye_line_roll(self) -> None:
         landmarks = np.array([[[10.0, 10.0], [20.0, 20.0], [15.0, 17.0], [12.0, 25.0], [18.0, 25.0]]])
 
         assert residual_eye_roll(landmarks).tolist() == pytest.approx([45.0])
+
+    @pytest.mark.parametrize("invalid_value", [np.nan, np.inf])
+    def test_rejects_non_finite_landmarks(self, invalid_value: float) -> None:
+        landmarks = np.array(
+            [[[10.0, 10.0], [invalid_value, 20.0], [15.0, 17.0], [12.0, 25.0], [18.0, 25.0]]],
+            dtype=np.float32,
+        )
+
+        with pytest.raises(ValueError, match="finite"):
+            residual_eye_roll(landmarks)
