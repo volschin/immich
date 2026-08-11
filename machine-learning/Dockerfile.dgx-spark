@@ -175,7 +175,8 @@ ENV TRANSFORMERS_CACHE=/cache \
     DEVICE=cuda \
     VIRTUAL_ENV=/opt/venv \
     MACHINE_LEARNING_CACHE_FOLDER=/cache \
-    MACHINE_LEARNING_OCR_MODEL_OVERRIDE=PP-OCRv6_medium
+    MACHINE_LEARNING_OCR_MODEL_OVERRIDE=PP-OCRv6_medium \
+    MACHINE_LEARNING_FACE_ROTATIONS=true
 
 # prevent core dumps
 RUN echo "hard core 0" >> /etc/security/limits.conf && \
