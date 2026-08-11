@@ -108,6 +108,22 @@ Die vier Läufe unterscheiden sich ausschließlich in der orthogonalen Bildorien
 
 Alle Boxecken und alle fünf Landmarken werden nach der Skalierungsrückführung aus der jeweiligen Orientierung in das Koordinatensystem des dekodierten Originalbilds transformiert. Die Transformation verwendet die ursprüngliche Bildbreite und -höhe und muss für Hoch- und Querformat algebraisch invertierbar sein.
 
+Für die mit `np.rot90` gegen den Uhrzeigersinn erzeugten Orientierungen gelten bei ursprünglicher Breite `W` und Höhe `H` folgende Rücktransformationen von `(x', y')` nach `(x, y)`:
+
+- `0°`: `(x, y) = (x', y')`
+- `90°`: `(x, y) = (W - 1 - y', x')`
+- `180°`: `(x, y) = (W - 1 - x', H - 1 - y')`
+- `270°`: `(x, y) = (y', H - 1 - x')`
+
+Diese Formeln gelten für Landmarken als Pixelmittelpunkte. Bounding-Boxes verwenden dagegen kontinuierliche Kantenkoordinaten. Für `[links, oben, rechts, unten] = [l, t, r, b]` gelten deshalb ohne `-1`:
+
+- `0°`: `[l, t, r, b]`
+- `90°`: `[W - b, l, W - t, r]`
+- `180°`: `[W - r, H - b, W - l, H - t]`
+- `270°`: `[t, H - r, b, H - l]`
+
+Landmarken und Boxen werden bewusst nicht durch denselben Koordinatenhelfer transformiert, damit kein systematischer Ein-Pixel-Versatz entsteht.
+
 Die Implementierung darf Landmarkenreihenfolge und Links-/Rechts-Semantik nicht vertauschen. Sie führt keine Spiegelung aus. Nicht endliche Koordinaten sind ein Requestfehler. Für normale, vom bestehenden SCRFD-Decoder gelieferte Randkoordinaten wird kein neuer, strengerer Clipping- oder Ablehnungsvertrag eingeführt.
 
 Exakte synthetische Tests prüfen für alle vier Orientierungen:
@@ -127,7 +143,9 @@ Die bereits orientierungsintern deduplizierten Ergebnisse werden in Originalkoor
 
 Ein gedrehter Treffer darf einem 0-Grad-Treffer nur zugeordnet werden, wenn ihre Bounding-Boxes mehr als `0,5` IoU erreichen. Das entspricht der Grenze, mit der der aktuelle Immich-Server beim Refresh ein vorhandenes Gesicht wiedererkennt.
 
-Die Zuordnung ist eins zu eins und deterministisch. Kandidatenpaare werden nach absteigendem IoU, anschließend nach Score und zuletzt nach einer festen Winkelreihenfolge verarbeitet. Ein gedrehter Treffer darf nicht mehreren 0-Grad-Treffern zugeordnet werden.
+Die Zuordnung ist deterministisch. Jeder gedrehte Treffer wird höchstens einer 0-Grad-Box zugeordnet; einer 0-Grad-Box dürfen dagegen passende Treffer aus mehreren Orientierungen angehören. Kandidatenpaare werden nach absteigendem IoU, anschließend nach Score und zuletzt nach einer festen Winkelreihenfolge verarbeitet.
+
+Die Beziehung ist damit ausdrücklich eine 0-Grad-verankerte n:1-Gruppierung und keine 1:1-Paarung. Beispielsweise dürfen die Treffer `A@90`, `A@180` und `A@270` gemeinsam der Box `A@0` zugeordnet werden. Überlappt ein einzelner gedrehter Treffer mehrere 0-Grad-Boxen mit mehr als `0,5` IoU, wird er ausschließlich der Box mit dem höchsten IoU zugeordnet. Bei gleichem IoU entscheiden der feste Score-/Winkel-/Index-Tiebreak. Alle 0-Grad-Boxen bleiben unabhängig von dieser Entscheidung erhalten; eine nicht ausgewählte Box verwendet weiterhin ihre eigenen 0-Grad-Landmarken.
 
 Für jede sicher zugeordnete Gruppe gilt:
 
@@ -172,7 +190,7 @@ Die fokussierten Tests müssen mindestens beweisen:
 - Der aktivierte Pfad verwendet dieselbe Session genau viermal.
 - Alle Koordinatentransformationen und ihre Inversen sind für Hoch- und Querformat korrekt.
 - Eine sichere Zuordnung behält exakt die 0-Grad-Box und übernimmt Score und Landmarken des besten Winkels.
-- Die eins-zu-eins-Zuordnung ist bei mehreren nahen Gesichtern deterministisch.
+- Die 0-Grad-verankerte n:1-Zuordnung ist bei mehreren nahen Gesichtern deterministisch: Ein gedrehter Treffer gehört höchstens zu einer Baseline, eine Baseline darf aber Treffer aus mehreren Winkeln sammeln.
 - Eine unklare Zuordnung behält ausschließlich den 0-Grad-Treffer.
 - Ein unabhängiger gedrehter Treffer wird ausgegeben und Duplikate über Winkel hinweg werden entfernt.
 - Nicht endliche transformierte Koordinaten lassen den Request fehlschlagen.
