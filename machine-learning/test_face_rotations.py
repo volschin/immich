@@ -76,6 +76,28 @@ class TestFaceRotationGeometry:
         with pytest.raises(ValueError, match="Mismatched face detection arrays"):
             detections_to_original(faces, 0, width=120, height=80)
 
+    def test_rejects_non_finite_source_scores(self) -> None:
+        faces = {
+            "boxes": np.zeros((1, 4), dtype=np.float32),
+            "scores": np.array([np.nan], dtype=np.float32),
+            "landmarks": np.zeros((1, 5, 2), dtype=np.float32),
+        }
+
+        with pytest.raises(ValueError, match="finite"):
+            detections_to_original(faces, 0, width=120, height=80)
+
+    @pytest.mark.parametrize("array_name", ["boxes", "scores", "landmarks"])
+    def test_rejects_non_float32_source_arrays(self, array_name: str) -> None:
+        faces = {
+            "boxes": np.zeros((1, 4), dtype=np.float32),
+            "scores": np.zeros((1,), dtype=np.float32),
+            "landmarks": np.zeros((1, 5, 2), dtype=np.float32),
+        }
+        faces[array_name] = faces[array_name].astype(np.float64)
+
+        with pytest.raises(ValueError, match="float32"):
+            detections_to_original(faces, 0, width=120, height=80)
+
     @pytest.mark.parametrize(
         ("angle", "rotated", "expected"),
         [
@@ -197,6 +219,39 @@ class TestFaceRotationMerge:
         )
 
         with pytest.raises(ValueError, match="Mismatched face detection arrays"):
+            merge_rotated_detections([malformed])
+
+    def test_rejects_non_finite_merged_boxes(self) -> None:
+        malformed = oriented(0, [[0, 0, np.inf, 20]], [0.9], marker=0)
+
+        with pytest.raises(ValueError, match="finite"):
+            merge_rotated_detections([malformed])
+
+    def test_rejects_non_finite_residual_rolls(self) -> None:
+        malformed = oriented(0, [[0, 0, 20, 20]], [0.9], marker=0, rolls=[np.nan])
+
+        with pytest.raises(ValueError, match="finite"):
+            merge_rotated_detections([malformed])
+
+    @pytest.mark.parametrize("array_name", ["boxes", "scores", "landmarks", "residual_rolls"])
+    def test_rejects_non_float32_merged_arrays(self, array_name: str) -> None:
+        valid = oriented(0, [[0, 0, 20, 20]], [0.9], marker=0)
+        arrays = {
+            "boxes": valid.boxes,
+            "scores": valid.scores,
+            "landmarks": valid.landmarks,
+            "residual_rolls": valid.residual_rolls,
+        }
+        arrays[array_name] = arrays[array_name].astype(np.float64)
+        malformed = OrientedDetections(
+            angle=0,
+            boxes=arrays["boxes"],
+            scores=arrays["scores"],
+            landmarks=arrays["landmarks"],
+            residual_rolls=arrays["residual_rolls"],
+        )
+
+        with pytest.raises(ValueError, match="float32"):
             merge_rotated_detections([malformed])
 
     def test_safe_match_keeps_baseline_box_and_best_landmarks(self) -> None:

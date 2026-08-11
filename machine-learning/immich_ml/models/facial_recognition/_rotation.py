@@ -86,27 +86,53 @@ def residual_eye_roll(landmarks: NDArray[np.float32]) -> NDArray[np.float32]:
     )
 
 
-def validate_detections(result: OrientedDetections) -> None:
-    count = len(result.scores)
+def _validate_detection_arrays(
+    *,
+    boxes: NDArray[np.float32],
+    scores: NDArray[np.float32],
+    landmarks: NDArray[np.float32],
+    residual_rolls: NDArray[np.float32] | None = None,
+) -> None:
     if (
-        result.boxes.shape != (count, 4)
-        or result.scores.shape != (count,)
-        or result.landmarks.shape != (count, 5, 2)
-        or result.residual_rolls.shape != (count,)
+        boxes.dtype != np.float32
+        or scores.dtype != np.float32
+        or landmarks.dtype != np.float32
+        or (residual_rolls is not None and residual_rolls.dtype != np.float32)
+    ):
+        raise ValueError("Face detection arrays must use float32")
+
+    if scores.ndim != 1:
+        raise ValueError("Mismatched face detection arrays")
+    count = scores.shape[0]
+    if (
+        boxes.shape != (count, 4)
+        or landmarks.shape != (count, 5, 2)
+        or (residual_rolls is not None and residual_rolls.shape != (count,))
     ):
         raise ValueError("Mismatched face detection arrays")
+
+    if not (
+        np.isfinite(boxes).all()
+        and np.isfinite(scores).all()
+        and np.isfinite(landmarks).all()
+        and (residual_rolls is None or np.isfinite(residual_rolls).all())
+    ):
+        raise ValueError("Face detection arrays must be finite")
+
+
+def validate_detections(result: OrientedDetections) -> None:
+    _validate_detection_arrays(
+        boxes=result.boxes,
+        scores=result.scores,
+        landmarks=result.landmarks,
+        residual_rolls=result.residual_rolls,
+    )
 
 
 def detections_to_original(
     faces: FaceDetectionOutput, angle: RotationAngle, *, width: int, height: int
 ) -> OrientedDetections:
-    count = len(faces["scores"])
-    if (
-        faces["boxes"].shape != (count, 4)
-        or faces["scores"].shape != (count,)
-        or faces["landmarks"].shape != (count, 5, 2)
-    ):
-        raise ValueError("Mismatched face detection arrays")
+    _validate_detection_arrays(boxes=faces["boxes"], scores=faces["scores"], landmarks=faces["landmarks"])
 
     result = OrientedDetections(
         angle=angle,
