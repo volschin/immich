@@ -1350,10 +1350,22 @@ Run from the repository root:
 git diff --check
 git status --short
 git diff --name-only origin/main...HEAD
+diff -u \
+  <(printf '%s\n' \
+    docs/superpowers/plans/2026-08-11-dgx-spark-face-rotations.md \
+    docs/superpowers/research/2026-08-11-rotationsrobuste-gesichtserkennung.md \
+    docs/superpowers/specs/2026-08-11-dgx-spark-face-rotations-design.md \
+    machine-learning/Dockerfile.dgx-spark \
+    machine-learning/immich_ml/config.py \
+    machine-learning/immich_ml/models/facial_recognition/_rotation.py \
+    machine-learning/immich_ml/models/facial_recognition/detection.py \
+    machine-learning/qualify_face_rotations.py \
+    machine-learning/test_face_rotations.py) \
+  <(git diff --name-only origin/main...HEAD | LC_ALL=C sort)
 git diff --exit-code origin/main...HEAD -- machine-learning/uv.lock machine-learning/uv.dgx-spark.lock machine-learning/Dockerfile server web
 ```
 
-Expected: only the spec/plan and files declared by Tasks 1-5 differ; both lockfiles, the standard Dockerfile, server, and web have no diff.
+Expected: exactly the preapproved research report, spec/plan, and files declared by Tasks 1-5 differ; the exact allowlist comparison and both lockfiles, the standard Dockerfile, server, and web checks exit 0.
 
 - [ ] **Step 2: Run focused red-green regression evidence one final time**
 
