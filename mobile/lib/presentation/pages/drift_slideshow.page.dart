@@ -11,7 +11,7 @@ import 'package:immich_mobile/domain/models/config/slideshow_config.dart';
 import 'package:immich_mobile/domain/services/timeline.service.dart';
 import 'package:immich_mobile/extensions/build_context_extensions.dart';
 import 'package:immich_mobile/extensions/scroll_extensions.dart';
-import 'package:immich_mobile/extensions/translate_extensions.dart';
+import 'package:immich_mobile/generated/translations.g.dart';
 import 'package:immich_mobile/pages/common/settings.page.dart';
 import 'package:immich_mobile/presentation/widgets/asset_viewer/video_viewer.widget.dart';
 import 'package:immich_mobile/presentation/widgets/images/image_provider.dart';
@@ -93,8 +93,8 @@ class _DriftSlideshowPageState extends ConsumerState<DriftSlideshowPage> with Si
 
     if (asset.isImage) {
       _createTimer();
-    } else if (ref.read(videoPlayerProvider(asset.heroTag)).status == VideoPlaybackStatus.paused) {
-      unawaited(ref.read(videoPlayerProvider(asset.heroTag).notifier).play());
+    } else if (ref.read(videoPlayerProvider(asset.id)).status == VideoPlaybackStatus.paused) {
+      unawaited(ref.read(videoPlayerProvider(asset.id).notifier).play());
     } else {
       unawaited(_nextPage());
     }
@@ -113,7 +113,7 @@ class _DriftSlideshowPageState extends ConsumerState<DriftSlideshowPage> with Si
     final asset = widget.timeline.getAssetSafe(_index)!;
 
     if (!asset.isImage) {
-      unawaited(ref.read(videoPlayerProvider(asset.heroTag).notifier).pause());
+      unawaited(ref.read(videoPlayerProvider(asset.id).notifier).pause());
     }
 
     setState(() {
@@ -300,7 +300,7 @@ class _DriftSlideshowPageState extends ConsumerState<DriftSlideshowPage> with Si
         borderRadius: BorderRadius.zero,
         minHeight: 5,
         value:
-            ref.watch(videoPlayerProvider(asset.heroTag).select((s) => s.position)).inMilliseconds /
+            ref.read(videoPlayerProvider(asset.id).select((s) => s.position)).inMilliseconds /
             asset.duration.inMilliseconds,
       );
     }
@@ -374,13 +374,13 @@ class _DriftSlideshowPageState extends ConsumerState<DriftSlideshowPage> with Si
         builder: (context, value, _) => buildPhotoView(scale * (1.0 + value * _kenBurnsZoom)),
       );
     } else {
-      final status = ref.watch(videoPlayerProvider(asset.heroTag).select((s) => s.status));
-      final position = ref.read(videoPlayerProvider(asset.heroTag)).position;
+      final status = ref.read(videoPlayerProvider(asset.id).select((s) => s.status));
+      final position = ref.read(videoPlayerProvider(asset.id)).position;
 
       if (status == VideoPlaybackStatus.completed && isCurrent && position.inMicroseconds > 0) {
         unawaited(_nextPage());
       } else if (status == VideoPlaybackStatus.playing) {
-        unawaited(ref.read(videoPlayerProvider(asset.heroTag).notifier).setLoop(false));
+        unawaited(ref.read(videoPlayerProvider(asset.id).notifier).setLoop(false));
       }
 
       return PhotoView.customChild(
@@ -411,7 +411,7 @@ class _DriftSlideshowPageState extends ConsumerState<DriftSlideshowPage> with Si
               children: [
                 AppBar(
                   backgroundColor: context.scaffoldBackgroundColor,
-                  title: Text("slideshow".t(context: context)),
+                  title: Text(context.t.slideshow),
                   actions: [
                     IconButton(
                       onPressed: _paused ? _play : _pause,
