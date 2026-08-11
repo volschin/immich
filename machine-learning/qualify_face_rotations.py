@@ -11,6 +11,7 @@ from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
+from io import BytesIO
 from pathlib import Path
 from typing import Literal, NoReturn, TypeAlias, cast
 
@@ -50,8 +51,7 @@ class PositiveMeasurement:
     candidate_detections: int
     baseline_distance: float | None
     candidate_distance: float | None
-    candidate_shared_distance: float | None
-    candidate_shared_distances: tuple[float, ...]
+    shared_distance_pairs: tuple[tuple[float, float], ...]
     candidate_only_distances: tuple[float, ...]
     baseline_recovered: bool
     candidate_recovered: bool
@@ -72,6 +72,13 @@ class NegativeMeasurement:
     baseline_detector_seconds: float
     candidate_detector_seconds: float
     merge: RotationMergeStats
+
+
+@dataclass(frozen=True)
+class CorpusEntry:
+    member: str
+    data: bytes
+    sha256: str
 
 
 def cosine_distance(left: NDArray[np.float64], right: NDArray[np.float64]) -> float:
@@ -204,6 +211,27 @@ def corpus_files(root: Path, folder: str, expected: int) -> list[Path]:
     return files
 
 
+def _sha256_bytes(value: bytes) -> str:
+    return hashlib.sha256(value).hexdigest()
+
+
+def _corpus_entries(root: Path, folder: str, expected: int) -> list[CorpusEntry]:
+    entries: list[CorpusEntry] = []
+    for path in corpus_files(root, folder, expected):
+        data = path.read_bytes()
+        entries.append(CorpusEntry(member=f"{folder}/{path.name}", data=data, sha256=_sha256_bytes(data)))
+    return entries
+
+
+def _corpus_identity(entries: list[CorpusEntry]) -> list[tuple[str, str]]:
+    return [(entry.member, entry.sha256) for entry in entries]
+
+
+def _decoded_rgb(entry: CorpusEntry) -> Image.Image:
+    with Image.open(BytesIO(entry.data)) as source:
+        return source.convert("RGB")
+
+
 def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as source:
@@ -259,19 +287,19 @@ def _same_detections(left: FaceDetectionOutput, right: FaceDetectionOutput) -> b
 
 def _candidate_box_partitions(
     baseline: FaceDetectionOutput, candidate: FaceDetectionOutput
-) -> tuple[list[int], list[int]]:
+) -> tuple[list[tuple[int, int]], list[int]]:
     baseline_boxes = baseline["boxes"]
     candidate_boxes = candidate["boxes"]
     unmatched = list(range(candidate_boxes.shape[0]))
-    shared: list[int] = []
-    for baseline_box in baseline_boxes:
+    shared: list[tuple[int, int]] = []
+    for baseline_index, baseline_box in enumerate(baseline_boxes):
         match = next(
             (index for index in unmatched if np.array_equal(baseline_box, candidate_boxes[index])),
             None,
         )
         if match is None:
             continue
-        shared.append(match)
+        shared.append((baseline_index, match))
         unmatched.remove(match)
     return shared, unmatched
 
@@ -305,11 +333,6 @@ def _embedding_distances(reference: NDArray[np.float64], embeddings: list[NDArra
     if any(embedding.shape != reference.shape for embedding in embeddings):
         raise RuntimeError("Recognition embedding dimensions do not match")
     return [cosine_distance(reference, embedding) for embedding in embeddings]
-
-
-def _nearest_distance(reference: NDArray[np.float64], embeddings: list[NDArray[np.float64]]) -> float | None:
-    distances = _embedding_distances(reference, embeddings)
-    return min(distances) if distances else None
 
 
 def _median(values: list[float]) -> float | None:
@@ -367,7 +390,7 @@ def _positive_angle_aggregates(measurements: list[PositiveMeasurement]) -> JsonO
                 [record.candidate_detector_seconds for record in records],
                 [record.candidate_total_seconds for record in records],
             ),
-            "shared_embedding_count": sum(len(record.candidate_shared_distances) for record in records),
+            "shared_embedding_count": sum(len(record.shared_distance_pairs) for record in records),
             "candidate_only_embedding_count": sum(len(record.candidate_only_distances) for record in records),
         }
     return aggregates
@@ -466,20 +489,10 @@ def _qualification_gates(
 
     embedding_non_regression = True
     for angle in CORPUS_ANGLES:
-        shared = [
-            record
-            for record in positives
-            if record.angle == angle
-            and record.baseline_distance is not None
-            and record.candidate_shared_distance is not None
-        ]
-        if shared:
-            baseline_median = _required_median(
-                [record.baseline_distance for record in shared if record.baseline_distance is not None]
-            )
-            candidate_median = _required_median(
-                [record.candidate_shared_distance for record in shared if record.candidate_shared_distance is not None]
-            )
+        shared_pairs = [pair for record in positives if record.angle == angle for pair in record.shared_distance_pairs]
+        if shared_pairs:
+            baseline_median = _required_median([baseline for baseline, _ in shared_pairs])
+            candidate_median = _required_median([candidate for _, candidate in shared_pairs])
             embedding_non_regression = embedding_non_regression and candidate_median <= baseline_median
 
     candidate_only_distances = [distance for record in positives for distance in record.candidate_only_distances]
@@ -510,25 +523,22 @@ def run_qualification(
     _validate_arguments(args)
     require_protected_directory(args.corpus)
     require_protected_directory(args.output.parent)
-    positive_files = corpus_files(args.corpus, "positive", EXPECTED_POSITIVE_COUNT)
-    negative_files = corpus_files(args.corpus, "negative", EXPECTED_NEGATIVE_COUNT)
-    input_hashes = [(path, sha256_file(path)) for path in [*positive_files, *negative_files]]
+    positive_entries = _corpus_entries(args.corpus, "positive", EXPECTED_POSITIVE_COUNT)
+    negative_entries = _corpus_entries(args.corpus, "negative", EXPECTED_NEGATIVE_COUNT)
+    input_identity = _corpus_identity([*positive_entries, *negative_entries])
     original_setting = settings.face_rotations
     try:
         detector.load()
         recognizer.load()
         detection_hash = sha256_file(detector.model_path)
         recognition_hash = sha256_file(recognizer.model_path)
-        detection_providers = _effective_providers(detector)
-        recognition_providers = _effective_providers(recognizer)
 
         positives: list[PositiveMeasurement] = []
         negatives: list[NegativeMeasurement] = []
         baseline_reproduced = True
 
-        for source_path in positive_files:
-            with Image.open(source_path) as source:
-                upright = source.convert("RGB")
+        for entry in positive_entries:
+            upright = _decoded_rgb(entry)
             upright_array = np.array(upright, dtype=np.uint8)
             with configured_face_rotations(False):
                 reference_faces = cast(
@@ -561,11 +571,15 @@ def run_qualification(
                 candidate_embeddings = _recognition_embeddings(recognizer, image, candidate.faces)
                 candidate_recognition_seconds = time.perf_counter() - candidate_recognition_started
 
-                baseline_distance = _nearest_distance(reference, baseline_embeddings)
+                baseline_distances = _embedding_distances(reference, baseline_embeddings)
+                baseline_distance = min(baseline_distances) if baseline_distances else None
                 candidate_distances = _embedding_distances(reference, candidate_embeddings)
                 candidate_distance = min(candidate_distances) if candidate_distances else None
                 shared_indices, candidate_only_indices = _candidate_box_partitions(baseline, candidate.faces)
-                candidate_shared_distances = tuple(candidate_distances[index] for index in shared_indices)
+                shared_distance_pairs = tuple(
+                    (baseline_distances[baseline_index], candidate_distances[candidate_index])
+                    for baseline_index, candidate_index in shared_indices
+                )
                 candidate_only_distances = tuple(candidate_distances[index] for index in candidate_only_indices)
                 positives.append(
                     PositiveMeasurement(
@@ -574,10 +588,7 @@ def run_qualification(
                         candidate_detections=candidate.faces["boxes"].shape[0],
                         baseline_distance=baseline_distance,
                         candidate_distance=candidate_distance,
-                        candidate_shared_distance=(
-                            min(candidate_shared_distances) if candidate_shared_distances else None
-                        ),
-                        candidate_shared_distances=candidate_shared_distances,
+                        shared_distance_pairs=shared_distance_pairs,
                         candidate_only_distances=candidate_only_distances,
                         baseline_recovered=baseline_distance is not None and baseline_distance <= args.max_distance,
                         candidate_recovered=candidate_distance is not None and candidate_distance <= args.max_distance,
@@ -592,9 +603,8 @@ def run_qualification(
                 if angle == 0:
                     baseline_reproduced = baseline_reproduced and _same_detections(reference_faces, baseline)
 
-        for source_path in negative_files:
-            with Image.open(source_path) as source:
-                upright = source.convert("RGB")
+        for entry in negative_entries:
+            upright = _decoded_rgb(entry)
             for angle in NEGATIVE_ANGLES:
                 image = np.array(rotated_image(upright, angle), dtype=np.uint8)
                 detector_timings = []
@@ -618,13 +628,19 @@ def run_qualification(
                     )
                 )
 
+        final_detection_providers = _effective_providers(detector)
+        final_recognition_providers = _effective_providers(recognizer)
         memory_mib = memory_reader()
-        if [(path, sha256_file(path)) for path, _ in input_hashes] != input_hashes:
+        final_entries = [
+            *_corpus_entries(args.corpus, "positive", EXPECTED_POSITIVE_COUNT),
+            *_corpus_entries(args.corpus, "negative", EXPECTED_NEGATIVE_COUNT),
+        ]
+        if _corpus_identity(final_entries) != input_identity:
             raise RuntimeError("Protected corpus changed during qualification")
         if sha256_file(detector.model_path) != detection_hash or sha256_file(recognizer.model_path) != recognition_hash:
             raise RuntimeError("Model artifact changed during qualification")
 
-        provider_sets = [detection_providers, recognition_providers]
+        provider_sets = [final_detection_providers, final_recognition_providers]
         gates = _qualification_gates(
             positives,
             negatives,
@@ -642,12 +658,12 @@ def run_qualification(
             "max_distance": args.max_distance,
             "positive_count": EXPECTED_POSITIVE_COUNT,
             "negative_count": EXPECTED_NEGATIVE_COUNT,
-            "file_sha256": sorted(digest for _, digest in input_hashes),
+            "file_sha256": sorted(digest for _, digest in input_identity),
             "artifact_sha256": {"detection": detection_hash, "recognition": recognition_hash},
             "provider": {
                 "expected": args.expected_provider,
-                "detection": detection_providers,
-                "recognition": recognition_providers,
+                "detection": final_detection_providers,
+                "recognition": final_recognition_providers,
             },
             "angles": _positive_angle_aggregates(positives),
             "negative_false_positives": _negative_angle_aggregates(negatives),

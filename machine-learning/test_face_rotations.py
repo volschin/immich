@@ -1,14 +1,17 @@
+import os
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
 from unittest import mock
 
 import numpy as np
+import orjson
 import pytest
 from PIL import Image
 from pytest import MonkeyPatch
 from pytest_mock import MockerFixture
 
+import qualify_face_rotations as qualification_cli
 from immich_ml.config import Settings, settings
 from immich_ml.models.facial_recognition._rotation import (
     OrientedDetections,
@@ -30,6 +33,7 @@ from qualify_face_rotations import (
     corpus_files,
     cosine_distance,
     cuda_gate,
+    cuda_process_memory_mib,
     paired_detections,
     require_protected_directory,
     run_qualification,
@@ -235,6 +239,26 @@ def test_cuda_gate_accepts_two_effective_cuda_sessions_with_positive_memory() ->
     )
 
 
+def test_cuda_process_memory_uses_only_current_pid(mocker: MockerFixture) -> None:
+    mocker.patch("qualify_face_rotations.os.getpid", return_value=4242)
+    mocker.patch(
+        "qualify_face_rotations.subprocess.run",
+        return_value=SimpleNamespace(stdout="1111, 900\n4242, 512\n"),
+    )
+
+    assert cuda_process_memory_mib() == 512
+
+
+def test_cuda_process_memory_returns_none_without_current_pid(mocker: MockerFixture) -> None:
+    mocker.patch("qualify_face_rotations.os.getpid", return_value=os.getpid())
+    mocker.patch(
+        "qualify_face_rotations.subprocess.run",
+        return_value=SimpleNamespace(stdout="1111, 900\n2222, 512\n"),
+    )
+
+    assert cuda_process_memory_mib() is None
+
+
 def test_gate_set_rejects_missing_or_additional_key() -> None:
     complete = {
         "baseline_reproduced": True,
@@ -257,8 +281,11 @@ def test_gate_set_rejects_missing_or_additional_key() -> None:
 
 
 class FakeEffectiveSession:
+    def __init__(self) -> None:
+        self.providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+
     def get_providers(self) -> list[str]:
-        return ["CUDAExecutionProvider", "CPUExecutionProvider"]
+        return self.providers.copy()
 
 
 class FakeSessionWrapper:
@@ -345,6 +372,79 @@ class ImprovingQualificationDetector(QualificationDetector):
             faces=faces,
             stats=RotationMergeStats((0,), 0, 0, 1),
         )
+
+
+class FallbackQualificationDetector(QualificationDetector):
+    def predict(self, image: np.ndarray, *, minScore: float) -> FaceDetectionOutput:
+        result = super().predict(image, minScore=minScore)
+        self.session.session.providers = ["CPUExecutionProvider"]
+        return result
+
+
+class MultipleSharedFacesDetector(QualificationDetector):
+    def __init__(self, model_path: Path) -> None:
+        super().__init__(model_path)
+        self.expect_reference = True
+        self.pairs_in_positive_source = 0
+
+    def predict(self, image: np.ndarray, *, minScore: float) -> FaceDetectionOutput:
+        if self.expect_reference:
+            self.expect_reference = False
+            return super().predict(image, minScore=minScore)
+        return {
+            "boxes": np.array([[1, 2, 10, 12], [20, 20, 30, 30]], dtype=np.float32),
+            "scores": np.array([0.9, 0.8], dtype=np.float32),
+            "landmarks": np.stack(
+                (
+                    np.full((5, 2), 3, dtype=np.float32),
+                    np.full((5, 2), 4, dtype=np.float32),
+                )
+            ),
+        }
+
+    def _predict_rotations(self, image: np.ndarray, min_score: float) -> RotationMergeResult:
+        faces: FaceDetectionOutput = {
+            "boxes": np.array([[1, 2, 10, 12], [20, 20, 30, 30]], dtype=np.float32),
+            "scores": np.array([0.9, 0.8], dtype=np.float32),
+            "landmarks": np.stack(
+                (
+                    np.full((5, 2), 5, dtype=np.float32),
+                    np.full((5, 2), 6, dtype=np.float32),
+                )
+            ),
+        }
+        self.pairs_in_positive_source += 1
+        if self.pairs_in_positive_source == 8:
+            self.pairs_in_positive_source = 0
+            self.expect_reference = True
+        return RotationMergeResult(
+            faces=faces,
+            stats=RotationMergeStats((0, 90), 2, 0, 0),
+        )
+
+
+def embedding_at_cosine_distance(distance: float) -> str:
+    projection = 1.0 - distance
+    perpendicular = float(np.sqrt(1.0 - projection * projection))
+    return f"[{projection},{perpendicular}]"
+
+
+class MultipleSharedFacesRecognizer(QualificationRecognizer):
+    def predict(self, image: np.ndarray, *, faces: FaceDetectionOutput) -> list[dict[str, object]]:
+        if len(faces["boxes"]) == 1:
+            embeddings = ["[1.0,0.0]"]
+        elif float(faces["landmarks"][0, 0, 0]) == 3.0:
+            embeddings = [embedding_at_cosine_distance(0.1), embedding_at_cosine_distance(0.2)]
+        else:
+            embeddings = [embedding_at_cosine_distance(0.1), embedding_at_cosine_distance(1.0)]
+        return [
+            {
+                "boundingBox": {"x1": 1, "y1": 2, "x2": 10, "y2": 12},
+                "embedding": embedding,
+                "score": 0.9,
+            }
+            for embedding in embeddings
+        ]
 
 
 class ExtraFaceRecognizer(QualificationRecognizer):
@@ -455,6 +555,21 @@ def test_provider_availability_does_not_replace_effective_session_evidence(tmp_p
     assert cast(dict[str, bool], result["gates"])["cuda_used"] is False
 
 
+def test_post_loop_effective_provider_state_controls_cuda_gate(tmp_path: Path) -> None:
+    args, detector, recognizer = qualification_fixture(tmp_path)
+    fallback_detector = FallbackQualificationDetector(detector.model_path)
+
+    result = run_qualification(
+        args,
+        cast(FaceDetector, fallback_detector),
+        cast(FaceRecognizer, recognizer),
+        memory_reader=lambda: 128,
+    )
+
+    assert cast(dict[str, bool], result["gates"])["cuda_used"] is False
+    assert cast(dict[str, object], result["provider"])["detection"] == ["CPUExecutionProvider"]
+
+
 def test_model_mutation_makes_qualification_invalid(tmp_path: Path) -> None:
     args, detector, recognizer = qualification_fixture(tmp_path)
 
@@ -469,6 +584,47 @@ def test_model_mutation_makes_qualification_invalid(tmp_path: Path) -> None:
             cast(FaceRecognizer, recognizer),
             memory_reader=mutate_detection_artifact,
         )
+
+
+def test_added_supported_corpus_member_makes_qualification_invalid(tmp_path: Path) -> None:
+    args, detector, recognizer = qualification_fixture(tmp_path)
+
+    def add_positive_member() -> int:
+        Image.new("RGB", (16, 16), (255, 0, 0)).save(args.corpus / "positive" / "added.png")
+        return 128
+
+    with pytest.raises((RuntimeError, ValueError), match="corpus|Expected exactly 10"):
+        run_qualification(
+            args,
+            cast(FaceDetector, detector),
+            cast(FaceRecognizer, recognizer),
+            memory_reader=add_positive_member,
+        )
+
+
+def test_changed_corpus_bytes_are_detected_after_measuring_the_snapshot(tmp_path: Path) -> None:
+    args, detector, recognizer = qualification_fixture(tmp_path)
+    source = args.corpus / "positive" / "positive-0.png"
+    observed_pixels: list[tuple[int, int, int]] = []
+
+    class MutatingDetector(QualificationDetector):
+        def load(self) -> None:
+            super().load()
+            Image.new("RGB", (16, 16), (255, 0, 0)).save(source)
+
+        def predict(self, image: np.ndarray, *, minScore: float) -> FaceDetectionOutput:
+            observed_pixels.append(tuple(int(value) for value in image[0, 0]))
+            return super().predict(image, minScore=minScore)
+
+    with pytest.raises(RuntimeError, match="corpus changed"):
+        run_qualification(
+            args,
+            cast(FaceDetector, MutatingDetector(detector.model_path)),
+            cast(FaceRecognizer, recognizer),
+            memory_reader=lambda: 128,
+        )
+
+    assert observed_pixels[0] == (0, 0, 0)
 
 
 def test_run_qualification_restores_setting_after_measurement_failure(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
@@ -527,6 +683,22 @@ def test_shared_embedding_gate_cannot_be_hidden_by_better_rotation_only_face(tmp
     assert gates["embedding_non_regression"] is False
 
 
+def test_embedding_gate_compares_every_baseline_preserved_shared_face(tmp_path: Path) -> None:
+    args, detector, recognizer = qualification_fixture(tmp_path)
+    multiple_detector = MultipleSharedFacesDetector(detector.model_path)
+    multiple_recognizer = MultipleSharedFacesRecognizer(recognizer.model_path)
+
+    result = run_qualification(
+        args,
+        cast(FaceDetector, multiple_detector),
+        cast(FaceRecognizer, multiple_recognizer),
+        memory_reader=lambda: 128,
+    )
+
+    gates = cast(dict[str, bool], result["gates"])
+    assert gates["embedding_non_regression"] is False
+
+
 def test_atomic_result_is_0600_and_leaves_no_temporary_file(tmp_path: Path) -> None:
     tmp_path.chmod(0o700)
     output = tmp_path / "qualification.json"
@@ -535,6 +707,85 @@ def test_atomic_result_is_0600_and_leaves_no_temporary_file(tmp_path: Path) -> N
 
     assert output.stat().st_mode & 0o777 == 0o600
     assert not output.with_suffix(".json.tmp").exists()
+
+
+def test_atomic_result_cleans_temporary_file_when_replace_fails(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
+    tmp_path.chmod(0o700)
+    output = tmp_path / "qualification.json"
+    output.write_text("previous")
+
+    def fail_replace(source: Path, destination: Path) -> None:
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(qualification_cli.os, "replace", fail_replace)
+
+    with pytest.raises(OSError, match="replace failed"):
+        write_public_result_atomic(output, {"schema": "test", "status": "ineligible"})
+
+    assert output.read_text() == "previous"
+    assert not output.with_suffix(".json.tmp").exists()
+
+
+@pytest.mark.parametrize(("status", "exit_code"), (("eligible", 0), ("ineligible", 1)))
+def test_main_writes_valid_result_before_status_exit(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+    status: str,
+    exit_code: int,
+) -> None:
+    tmp_path.chmod(0o700)
+    output = tmp_path / "qualification.json"
+    monkeypatch.setattr(qualification_cli, "FaceDetector", lambda model: object())
+    monkeypatch.setattr(qualification_cli, "FaceRecognizer", lambda model: object())
+    monkeypatch.setattr(qualification_cli, "run_qualification", lambda args, detector, recognizer: {"status": status})
+
+    with pytest.raises(SystemExit) as raised:
+        qualification_cli.main(
+            [
+                "--corpus",
+                str(tmp_path / "corpus"),
+                "--output",
+                str(output),
+                "--min-score",
+                "0.7",
+                "--max-distance",
+                "0.6",
+            ]
+        )
+
+    assert raised.value.code == exit_code
+    assert output.read_bytes() == orjson.dumps(
+        {"status": status},
+        option=orjson.OPT_INDENT_2 | orjson.OPT_SORT_KEYS,
+    )
+
+
+def test_main_does_not_write_result_when_measurement_is_invalid(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
+    tmp_path.chmod(0o700)
+    output = tmp_path / "qualification.json"
+    monkeypatch.setattr(qualification_cli, "FaceDetector", lambda model: object())
+    monkeypatch.setattr(qualification_cli, "FaceRecognizer", lambda model: object())
+
+    def fail_qualification(args: object, detector: object, recognizer: object) -> dict[str, object]:
+        raise RuntimeError("invalid measurement")
+
+    monkeypatch.setattr(qualification_cli, "run_qualification", fail_qualification)
+
+    with pytest.raises(RuntimeError, match="invalid measurement"):
+        qualification_cli.main(
+            [
+                "--corpus",
+                str(tmp_path / "corpus"),
+                "--output",
+                str(output),
+                "--min-score",
+                "0.7",
+                "--max-distance",
+                "0.6",
+            ]
+        )
+
+    assert not output.exists()
 
 
 class TestFaceRotationDetector:
