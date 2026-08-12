@@ -1057,16 +1057,16 @@ class TestFaceRotationMerge:
         with pytest.raises(ValueError, match="float32"):
             merge_rotated_detections([malformed])
 
-    def test_safe_match_keeps_baseline_box_and_best_landmarks(self) -> None:
+    def test_safe_match_returns_complete_rotated_detection(self) -> None:
         result = merge_rotated_detections(
             [
-                oriented(0, [[10, 10, 50, 50]], [0.80], marker=0),
-                oriented(90, [[12, 12, 52, 52]], [0.95], marker=90),
+                oriented(0, [[10, 10, 50, 50]], [0.99], marker=0),
+                oriented(90, [[12, 12, 52, 52]], [0.80], marker=90),
             ]
         )
 
-        assert result.faces["boxes"].tolist() == [[10, 10, 50, 50]]
-        assert result.faces["scores"].tolist() == pytest.approx([0.95])
+        assert result.faces["boxes"].tolist() == [[12, 12, 52, 52]]
+        assert result.faces["scores"].tolist() == pytest.approx([0.80])
         assert np.all(result.faces["landmarks"] == 90)
         assert result.stats.selected_angles == (90,)
         assert result.stats.safe_matches == 1
@@ -1074,25 +1074,29 @@ class TestFaceRotationMerge:
     def test_one_baseline_collects_multiple_orientations(self) -> None:
         result = merge_rotated_detections(
             [
-                oriented(0, [[10, 10, 50, 50]], [0.80], marker=0),
+                oriented(0, [[10, 10, 50, 50]], [0.99], marker=0),
                 oriented(90, [[11, 11, 51, 51]], [0.85], marker=90),
                 oriented(180, [[12, 12, 52, 52]], [0.90], marker=180),
             ]
         )
 
-        assert result.faces["boxes"].tolist() == [[10, 10, 50, 50]]
+        assert result.faces["boxes"].tolist() == [[12, 12, 52, 52]]
+        assert result.faces["scores"].tolist() == pytest.approx([0.90])
         assert np.all(result.faces["landmarks"] == 180)
         assert result.stats.safe_matches == 2
 
-    def test_equal_score_prefers_lower_residual_roll(self) -> None:
+    def test_equal_rotated_scores_prefer_lower_residual_roll(self) -> None:
         result = merge_rotated_detections(
             [
-                oriented(0, [[10, 10, 50, 50]], [0.90], marker=0, rolls=[20]),
-                oriented(90, [[11, 11, 51, 51]], [0.90], marker=90, rolls=[5]),
+                oriented(0, [[10, 10, 50, 50]], [0.99], marker=0),
+                oriented(90, [[11, 11, 51, 51]], [0.90], marker=90, rolls=[20]),
+                oriented(180, [[12, 12, 52, 52]], [0.90], marker=180, rolls=[5]),
             ]
         )
 
-        assert np.all(result.faces["landmarks"] == 90)
+        assert result.faces["boxes"].tolist() == [[12, 12, 52, 52]]
+        assert np.all(result.faces["landmarks"] == 180)
+        assert result.stats.selected_angles == (180,)
 
     def test_equal_score_and_roll_prefers_lower_angle(self) -> None:
         result = merge_rotated_detections(
@@ -1106,17 +1110,21 @@ class TestFaceRotationMerge:
         assert np.all(result.faces["landmarks"] == 90)
         assert result.stats.selected_angles == (90,)
 
-    def test_ambiguous_mutual_centers_keep_only_baseline(self) -> None:
+    def test_shifted_rotated_match_replaces_baseline(self) -> None:
         result = merge_rotated_detections(
             [
-                oriented(0, [[0, 0, 100, 100]], [0.80], marker=0),
-                oriented(90, [[30, 30, 130, 130]], [0.95], marker=90),
+                oriented(0, [[0, 0, 100, 100]], [0.99], marker=0),
+                oriented(90, [[70, 20, 110, 60]], [0.80], marker=90),
             ]
         )
 
-        assert result.faces["boxes"].tolist() == [[0, 0, 100, 100]]
-        assert np.all(result.faces["landmarks"] == 0)
-        assert result.stats.ambiguous_suppressed == 1
+        assert result.faces["boxes"].tolist() == [[70, 20, 110, 60]]
+        assert result.faces["scores"].tolist() == pytest.approx([0.80])
+        assert np.all(result.faces["landmarks"] == 90)
+        assert result.stats.selected_angles == (90,)
+        assert result.stats.safe_matches == 1
+        assert result.stats.ambiguous_suppressed == 0
+        assert result.stats.independent_faces == 0
 
     def test_independent_rotated_face_is_added(self) -> None:
         result = merge_rotated_detections(

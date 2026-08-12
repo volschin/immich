@@ -163,8 +163,16 @@ def contains(box: NDArray[np.float32], point: tuple[float, float]) -> bool:
     return float(box[0]) <= point[0] <= float(box[2]) and float(box[1]) <= point[1] <= float(box[3])
 
 
-def mutually_contains_centers(left: NDArray[np.float32], right: NDArray[np.float32]) -> bool:
-    return contains(left, center(right)) and contains(right, center(left))
+def boxes_overlap(left: NDArray[np.float32], right: NDArray[np.float32]) -> bool:
+    return max(float(left[0]), float(right[0])) < min(float(left[2]), float(right[2])) and max(
+        float(left[1]), float(right[1])
+    ) < min(float(left[3]), float(right[3]))
+
+
+def plausibly_same_face(left: NDArray[np.float32], right: NDArray[np.float32]) -> bool:
+    return box_iou(left, right) > 0.4 or (
+        boxes_overlap(left, right) and (contains(left, center(right)) or contains(right, center(left)))
+    )
 
 
 def merge_rotated_detections(results: list[OrientedDetections]) -> RotationMergeResult:
@@ -185,8 +193,10 @@ def merge_rotated_detections(results: list[OrientedDetections]) -> RotationMerge
             continue
         for candidate_index in range(len(result.scores)):
             for baseline_index in range(len(baseline.scores)):
-                overlap = box_iou(baseline.boxes[baseline_index], result.boxes[candidate_index])
-                if overlap > 0.5:
+                baseline_box = baseline.boxes[baseline_index]
+                candidate_box = result.boxes[candidate_index]
+                overlap = box_iou(baseline_box, candidate_box)
+                if plausibly_same_face(baseline_box, candidate_box):
                     pairs.append(
                         (
                             -overlap,
@@ -211,32 +221,28 @@ def merge_rotated_detections(results: list[OrientedDetections]) -> RotationMerge
     output_landmarks: list[NDArray[np.float32]] = []
     selected_angles: list[RotationAngle] = []
     for baseline_index, group in groups.items():
+        candidates = group[1:] if len(group) > 1 else group
         selected, selected_index = max(
-            group,
+            candidates,
             key=lambda item: (
                 float(item[0].scores[item[1]]),
                 -abs(float(item[0].residual_rolls[item[1]])),
                 -ROTATION_ANGLES.index(item[0].angle),
             ),
         )
-        output_boxes.append(baseline.boxes[baseline_index].copy())
+        output_boxes.append(selected.boxes[selected_index].copy())
         output_scores.append(selected.scores[selected_index])
         output_landmarks.append(selected.landmarks[selected_index].copy())
         selected_angles.append(selected.angle)
 
     independent: list[tuple[OrientedDetections, int]] = []
-    ambiguous_suppressed = 0
     for result_index, result in enumerate(results):
         if result.angle == 0:
             continue
         for candidate_index in range(len(result.scores)):
             if (result_index, candidate_index) in assigned:
                 continue
-            candidate_box = result.boxes[candidate_index]
-            if any(mutually_contains_centers(box, candidate_box) for box in baseline.boxes):
-                ambiguous_suppressed += 1
-            else:
-                independent.append((result, candidate_index))
+            independent.append((result, candidate_index))
 
     independent.sort(
         key=lambda item: (
@@ -275,7 +281,7 @@ def merge_rotated_detections(results: list[OrientedDetections]) -> RotationMerge
         stats=RotationMergeStats(
             selected_angles=tuple(selected_angles),
             safe_matches=len(assigned),
-            ambiguous_suppressed=ambiguous_suppressed,
+            ambiguous_suppressed=0,
             independent_faces=len(output_boxes) - len(baseline.scores),
         ),
     )
