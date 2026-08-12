@@ -1126,6 +1126,17 @@ class TestFaceRotationMerge:
         assert result.stats.ambiguous_suppressed == 0
         assert result.stats.independent_faces == 0
 
+    def test_standalone_baseline_preserves_detection_values(self) -> None:
+        result = merge_rotated_detections([oriented(0, [[10, 20, 30, 40]], [0.73], marker=7)])
+
+        assert result.faces["boxes"].tolist() == [[10, 20, 30, 40]]
+        assert result.faces["scores"].tolist() == pytest.approx([0.73])
+        assert np.all(result.faces["landmarks"] == 7)
+        assert result.stats.selected_angles == (0,)
+        assert result.stats.safe_matches == 0
+        assert result.stats.ambiguous_suppressed == 0
+        assert result.stats.independent_faces == 0
+
     def test_independent_rotated_face_is_added(self) -> None:
         result = merge_rotated_detections(
             [
