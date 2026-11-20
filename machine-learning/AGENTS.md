@@ -57,12 +57,10 @@ working tree and preserve unrelated or pre-existing changes.
   DGX-Spark-only unless the task explicitly expands the scope.
 - Preserve immutable base-image and tool-image digests. Version bumps require
   review of the exact upstream artifact and a deliberate digest update.
-- Treat the ONNX Runtime source build, Python ABI, CUDA/cuDNN versions, CUDA
-  architectures, and CUTLASS/LLM symbol workaround as one compatibility set.
-  Do not change one item based only on version availability.
-- Preserve the separation between `builder-ort`, `builder`, and `prod`; do not
-  add compilers, source trees, caches, or build-only packages to `prod` without
-  a concrete runtime need.
+- Verify the ONNX Runtime wheel hash, Python ABI, ARM64 architecture, and CUDA/cuDNN
+  compatibility together. A source build must also verify CUDA architectures and
+  the linked CUTLASS/LLM symbols.
+- Keep build-only packages in the builder stage.
 - Preserve the build-time checks that reject a shadowing CPU ONNX Runtime,
   require `CUDAExecutionProvider`, and `dlopen` the CUDA provider library.
   Provider enumeration alone is insufficient because ONNX Runtime can still
@@ -75,7 +73,8 @@ working tree and preserve unrelated or pre-existing changes.
   For versions whose build wrapper supports telemetry, compile it out with the
   upstream no-telemetry option and fail the build unless the generated CMake
   cache proves `onnxruntime_USE_TELEMETRY:BOOL=OFF`. A runtime environment
-  variable alone is not sufficient for an image built from source here.
+  variable alone is not sufficient for an image built from source here. For the
+  official wheel, use the upstream ORT_DISABLE_TELEMETRY setting before import.
 - Do not weaken build assertions or replace hard failures with silent CPU,
   OCR-model, or feature fallbacks to make a build pass.
 
@@ -91,3 +90,14 @@ working tree and preserve unrelated or pre-existing changes.
 - A rollout is a separate operation. Before any authorized deployment, inspect
   the current live state, prepare a rollback path, change only the intended ML
   image reference, and verify unrelated services remain unchanged.
+
+## Upstream ML workflows
+
+- Install with `uv sync --extra cpu`; run tools through `uv run` or the mise tasks.
+- `mise //machine-learning:check` is `mypy --strict`, and ruff enforces line length 120. Code must pass both.
+- `immich_ml/main.py` is the app (`/predict`, `/ping`); `pipeline.py` composes the Clip, FacialRecognition and Ocr pipelines.
+
+## Skills
+
+- **Add or change a model**: models live in `immich_ml/models/{clip,facial_recognition,ocr}/` and extend `InferenceModel` in `models/base.py`, which downloads weights with Hugging Face `snapshot_download` into the cache folder. Loaded models are kept in `models/cache.py` `ModelCache`, keyed by class, name and graph, with TTL eviction. Execution backends (ONNX Runtime, RKNN, Arm NN) are in `immich_ml/sessions/`.
+- **Run tests**: the upstream suite is in `test_main.py`. One class with `uv run pytest test_main.py -k TestCache`, one test with `test_main.py::TestCLIP::test_name`. `mise //machine-learning:test-full` downloads real models and runs the prediction endpoint tests.

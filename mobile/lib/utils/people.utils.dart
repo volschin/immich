@@ -4,9 +4,13 @@ import 'package:immich_mobile/generated/translations.g.dart';
 import 'package:immich_mobile/presentation/widgets/people/person_edit_birthday_modal.widget.dart';
 import 'package:immich_mobile/presentation/widgets/people/person_edit_name_modal.widget.dart';
 
-String formatAge(DateTime birthDate, DateTime referenceDate) {
+String? formatAge(DateTime birthDate, DateTime referenceDate) {
   final int ageInYears = _calculateAge(birthDate, referenceDate);
   final int ageInMonths = _calculateAgeInMonths(birthDate, referenceDate);
+
+  if (ageInYears < 0) {
+    return null;
+  }
 
   final t = StaticTranslations.instance;
   if (ageInMonths <= 11) {
@@ -34,22 +38,22 @@ int _calculateAgeInMonths(DateTime birthDate, DateTime referenceDate) {
       (referenceDate.day < birthDate.day ? 1 : 0);
 }
 
-Future<String?> showNameEditModal(BuildContext context, DriftPerson person) {
+Future<String?> showNameEditModal(BuildContext context, Person person) {
   return showDialog<String?>(
     context: context,
     useRootNavigator: false,
     builder: (BuildContext context) {
-      return DriftPersonNameEditForm(person: person);
+      return PersonNameEditForm(person: person);
     },
   );
 }
 
-Future<DateTime?> showBirthdayEditModal(BuildContext context, DriftPerson person) {
+Future<DateTime?> showBirthdayEditModal(BuildContext context, Person person) {
   return showDialog<DateTime?>(
     context: context,
     useRootNavigator: false,
     builder: (BuildContext context) {
-      return DriftPersonBirthdayEditForm(person: person);
+      return PersonBirthdayEditForm(person: person);
     },
   );
 }

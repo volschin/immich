@@ -1,9 +1,8 @@
+import { MediaType } from '#lib/constants.ts';
 import type { QueueResponseDto } from '@immich/sdk';
 import type { ActionItem } from '@immich/ui';
 import type { DateTime } from 'luxon';
 import type { SvelteSet } from 'svelte/reactivity';
-import { MediaType } from '$lib/constants';
-import type { TimelineAsset } from '$lib/managers/timeline-manager/types';
 
 export type LatLng = { lng: number; lat: number };
 
@@ -38,13 +37,6 @@ export enum OnboardingRole {
   SERVER = 'server',
   USER = 'user',
 }
-
-export type AssetControlContext = {
-  // Wrap assets in a function, because context isn't reactive.
-  getAssets: () => TimelineAsset[]; // All assets includes partners' assets
-  getOwnedAssets: () => TimelineAsset[]; // Only assets owned by the user
-  clearSelect: () => void;
-};
 
 export type SearchCameraFilter = {
   make?: string;
@@ -84,6 +76,14 @@ export type SearchFilter = {
   rating?: number | null;
 };
 
+export type PeopleFilter = {
+  sharedById?: string;
+  sharedWithId?: string;
+  isFavorite?: boolean;
+  isHidden?: boolean;
+  name?: string;
+};
+
 export type JSONSchemaType = 'string' | 'number' | 'integer' | 'boolean' | 'object';
 
 export type JSONSchemaProperty = {
@@ -100,7 +100,7 @@ export type JSONSchemaProperty = {
   properties?: Record<string, JSONSchemaProperty>;
   required?: string[];
   uiHint?: {
-    type?: 'AlbumId' | 'AssetId' | 'PersonId';
+    type?: 'AlbumId' | 'AssetId' | 'PersonId' | 'TagId' | 'TagValue';
     order?: number;
   };
 };

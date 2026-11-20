@@ -6,11 +6,7 @@ import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:immich_mobile/constants/enums.dart';
 import 'package:immich_mobile/generated/translations.g.dart';
 import 'package:immich_mobile/providers/infrastructure/settings.provider.dart';
-import 'package:immich_mobile/widgets/settings/setting_group_title.dart';
-import 'package:immich_mobile/widgets/settings/settings_radio_list_tile.dart';
-import 'package:immich_mobile/widgets/settings/settings_slider_list_tile.dart';
-import 'package:immich_mobile/widgets/settings/settings_sub_title.dart';
-import 'package:immich_mobile/widgets/settings/settings_switch_list_tile.dart';
+import 'package:immich_ui/immich_ui.dart';
 
 class SlideshowSettings extends HookConsumerWidget {
   const SlideshowSettings({super.key});
@@ -23,16 +19,16 @@ class SlideshowSettings extends HookConsumerWidget {
     final useLook = useState(slideshow.look);
     final useDirection = useState(slideshow.direction);
 
-    useValueChanged<bool, void>(useRepeat.value, (_, __) {
+    useValueChanged<bool, void>(useRepeat.value, (_, _) {
       unawaited(ref.read(settingsProvider).write(.slideshowRepeat, useRepeat.value));
     });
-    useValueChanged<int, void>(useDuration.value, (_, __) {
+    useValueChanged<int, void>(useDuration.value, (_, _) {
       unawaited(ref.read(settingsProvider).write(.slideshowDuration, useDuration.value));
     });
-    useValueChanged<SlideshowLook, void>(useLook.value, (_, __) {
+    useValueChanged<SlideshowLook, void>(useLook.value, (_, _) {
       unawaited(ref.read(settingsProvider).write(.slideshowLook, useLook.value));
     });
-    useValueChanged<SlideshowDirection, void>(useDirection.value, (_, __) {
+    useValueChanged<SlideshowDirection, void>(useDirection.value, (_, _) {
       unawaited(ref.read(settingsProvider).write(.slideshowDirection, useDirection.value));
     });
 

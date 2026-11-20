@@ -24,7 +24,7 @@ from immich_ml.config import settings
 from immich_ml.models.facial_recognition._rotation import RotationMergeResult, RotationMergeStats
 from immich_ml.models.facial_recognition.detection import FaceDetector
 from immich_ml.models.facial_recognition.recognition import FaceRecognizer
-from immich_ml.schemas import FaceDetectionOutput, FacialRecognitionOutput
+from immich_ml.schemas import FaceDetectionOptions, FaceDetectionOutput, FaceRecognitionOptions, FacialRecognitionOutput
 
 CORPUS_ANGLES = (0, 30, 45, 60, 90, 135, 180, 270)
 NEGATIVE_ANGLES = (0, 90, 180, 270)
@@ -129,7 +129,7 @@ def paired_detections(
 ) -> tuple[FaceDetectionOutput, RotationMergeResult]:
     baseline_started = time.perf_counter()
     with configured_face_rotations(False):
-        baseline = cast(FaceDetectionOutput, detector.predict(image, minScore=min_score))
+        baseline = cast(FaceDetectionOutput, detector.predict(image, options=FaceDetectionOptions(min_score=min_score)))
     baseline_seconds = time.perf_counter() - baseline_started
 
     candidate_started = time.perf_counter()
@@ -260,7 +260,9 @@ def _validate_arguments(args: QualificationArguments) -> None:
 
 def _effective_providers(model: object) -> list[str]:
     wrapper: object = getattr(model, "session", None)
-    effective_session: object = getattr(wrapper, "session", None)
+    graphs = getattr(wrapper, "graphs", {})
+    graph = next(iter(graphs.values()), None)
+    effective_session: object = getattr(graph, "_session", None)
     getter_value: object = getattr(effective_session, "get_providers", None)
     if not callable(getter_value):
         raise RuntimeError("Loaded model session does not expose effective providers")
@@ -312,7 +314,7 @@ def _recognition_embeddings(
     image: NDArray[np.uint8],
     faces: FaceDetectionOutput,
 ) -> list[NDArray[np.float64]]:
-    recognized = cast(FacialRecognitionOutput, recognizer.predict(image, faces=faces))
+    recognized = cast(FacialRecognitionOutput, recognizer.predict(image, faces, options=FaceRecognitionOptions()))
     if len(recognized) != faces["boxes"].shape[0]:
         raise RuntimeError("Recognition output count does not match detection count")
     embeddings: list[NDArray[np.float64]] = []
@@ -540,7 +542,7 @@ def run_qualification(
             with configured_face_rotations(False):
                 reference_faces = cast(
                     FaceDetectionOutput,
-                    detector.predict(upright_array, minScore=args.min_score),
+                    detector.predict(upright_array, options=FaceDetectionOptions(min_score=args.min_score)),
                 )
             if reference_faces["boxes"].shape[0] != 1:
                 raise ValueError("Each upright positive source must produce exactly one baseline face")

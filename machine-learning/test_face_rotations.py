@@ -27,7 +27,7 @@ from immich_ml.models.facial_recognition._rotation import (
 )
 from immich_ml.models.facial_recognition.detection import FaceDetector
 from immich_ml.models.facial_recognition.recognition import FaceRecognizer
-from immich_ml.schemas import FaceDetectionOutput
+from immich_ml.schemas import FaceDetectionOptions, FaceDetectionOutput, FaceRecognitionOptions
 from qualify_face_rotations import (
     QualificationArguments,
     corpus_files,
@@ -52,6 +52,8 @@ def detector_with_session(mocker: MockerFixture) -> tuple[FaceDetector, mock.Moc
     mocker.patch.object(FaceDetector, "load")
     detector = FaceDetector("antelopev2", cache_dir="test_cache")
     session = mock.Mock()
+    session.for_shape.return_value = session
+    session.normalizes_input = False
     session.get_inputs.return_value = [SimpleNamespace(name="input.1")]
     session.run.return_value = empty_scrfd_heads()
     detector.session = session
@@ -89,7 +91,7 @@ class RecordingDetector:
         self.fail_candidate = fail_candidate
         self.calls: list[tuple[bool, np.ndarray]] = []
 
-    def predict(self, image: np.ndarray, *, minScore: float) -> FaceDetectionOutput:
+    def predict(self, image: np.ndarray, *, options: FaceDetectionOptions) -> FaceDetectionOutput:
         self.calls.append((settings.face_rotations, image))
         return empty_faces()
 
@@ -312,7 +314,8 @@ class FakeEffectiveSession:
 
 class FakeSessionWrapper:
     def __init__(self) -> None:
-        self.session = FakeEffectiveSession()
+        self.providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+        self.graphs = {0: SimpleNamespace(_session=FakeEffectiveSession())}
 
 
 class QualificationDetector:
@@ -325,7 +328,7 @@ class QualificationDetector:
     def load(self) -> None:
         self.load_calls += 1
 
-    def predict(self, image: np.ndarray, *, minScore: float) -> FaceDetectionOutput:
+    def predict(self, image: np.ndarray, *, options: FaceDetectionOptions) -> FaceDetectionOutput:
         if self.fail:
             raise RuntimeError("detector failed")
         return {
@@ -336,7 +339,7 @@ class QualificationDetector:
 
     def _predict_rotations(self, image: np.ndarray, min_score: float) -> RotationMergeResult:
         return RotationMergeResult(
-            faces=self.predict(image, minScore=min_score),
+            faces=self.predict(image, options=FaceDetectionOptions(min_score=min_score)),
             stats=RotationMergeStats((0,), 1, 0, 0),
         )
 
@@ -350,7 +353,9 @@ class QualificationRecognizer:
     def load(self) -> None:
         self.load_calls += 1
 
-    def predict(self, image: np.ndarray, *, faces: FaceDetectionOutput) -> list[dict[str, object]]:
+    def predict(
+        self, image: np.ndarray, faces: FaceDetectionOutput, *, options: FaceRecognitionOptions
+    ) -> list[dict[str, object]]:
         return [
             {
                 "boundingBox": {"x1": 1, "y1": 2, "x2": 10, "y2": 12},
@@ -379,16 +384,16 @@ class ExtraFaceDetector(QualificationDetector):
 
 
 class ImprovingQualificationDetector(QualificationDetector):
-    def predict(self, image: np.ndarray, *, minScore: float) -> FaceDetectionOutput:
+    def predict(self, image: np.ndarray, *, options: FaceDetectionOptions) -> FaceDetectionOutput:
         if image.shape[:2] != (16, 16):
             return empty_faces()
-        return super().predict(image, minScore=minScore)
+        return super().predict(image, options=options)
 
     def _predict_rotations(self, image: np.ndarray, min_score: float) -> RotationMergeResult:
         faces = QualificationDetector.predict(
             self,
             np.zeros((16, 16, 3), dtype=np.uint8),
-            minScore=min_score,
+            options=FaceDetectionOptions(min_score=min_score),
         )
         return RotationMergeResult(
             faces=faces,
@@ -397,9 +402,9 @@ class ImprovingQualificationDetector(QualificationDetector):
 
 
 class FallbackQualificationDetector(QualificationDetector):
-    def predict(self, image: np.ndarray, *, minScore: float) -> FaceDetectionOutput:
-        result = super().predict(image, minScore=minScore)
-        self.session.session.providers = ["CPUExecutionProvider"]
+    def predict(self, image: np.ndarray, *, options: FaceDetectionOptions) -> FaceDetectionOutput:
+        result = super().predict(image, options=options)
+        self.session.graphs[0]._session.providers = ["CPUExecutionProvider"]
         return result
 
 
@@ -409,10 +414,10 @@ class MultipleSharedFacesDetector(QualificationDetector):
         self.expect_reference = True
         self.pairs_in_positive_source = 0
 
-    def predict(self, image: np.ndarray, *, minScore: float) -> FaceDetectionOutput:
+    def predict(self, image: np.ndarray, *, options: FaceDetectionOptions) -> FaceDetectionOutput:
         if self.expect_reference:
             self.expect_reference = False
-            return super().predict(image, minScore=minScore)
+            return super().predict(image, options=options)
         return {
             "boxes": np.array([[1, 2, 10, 12], [20, 20, 30, 30]], dtype=np.float32),
             "scores": np.array([0.9, 0.8], dtype=np.float32),
@@ -452,7 +457,9 @@ def embedding_at_cosine_distance(distance: float) -> str:
 
 
 class MultipleSharedFacesRecognizer(QualificationRecognizer):
-    def predict(self, image: np.ndarray, *, faces: FaceDetectionOutput) -> list[dict[str, object]]:
+    def predict(
+        self, image: np.ndarray, faces: FaceDetectionOutput, *, options: FaceRecognitionOptions
+    ) -> list[dict[str, object]]:
         if len(faces["boxes"]) == 1:
             embeddings = ["[1.0,0.0]"]
         elif float(faces["landmarks"][0, 0, 0]) == 3.0:
@@ -481,7 +488,9 @@ class ExtraFaceRecognizer(QualificationRecognizer):
         self.shared_embedding = shared_embedding
         self.extra_embedding = extra_embedding
 
-    def predict(self, image: np.ndarray, *, faces: FaceDetectionOutput) -> list[dict[str, object]]:
+    def predict(
+        self, image: np.ndarray, faces: FaceDetectionOutput, *, options: FaceRecognitionOptions
+    ) -> list[dict[str, object]]:
         embeddings = [self.shared_embedding, self.extra_embedding] if faces["boxes"].shape[0] == 2 else ["[1.0,0.0]"]
         return [
             {
@@ -563,8 +572,8 @@ def test_provider_availability_does_not_replace_effective_session_evidence(tmp_p
     args, detector, recognizer = qualification_fixture(tmp_path)
     detector.session.providers = ["CUDAExecutionProvider"]
     recognizer.session.providers = ["CUDAExecutionProvider"]
-    detector.session.session = SimpleNamespace(get_providers=lambda: ["CPUExecutionProvider"])
-    recognizer.session.session = SimpleNamespace(get_providers=lambda: ["CPUExecutionProvider"])
+    detector.session.graphs[0]._session = SimpleNamespace(get_providers=lambda: ["CPUExecutionProvider"])
+    recognizer.session.graphs[0]._session = SimpleNamespace(get_providers=lambda: ["CPUExecutionProvider"])
 
     result = run_qualification(
         args,
@@ -635,9 +644,10 @@ def test_changed_corpus_bytes_are_detected_after_measuring_the_snapshot(tmp_path
             super().load()
             Image.new("RGB", (16, 16), (255, 0, 0)).save(source)
 
-        def predict(self, image: np.ndarray, *, minScore: float) -> FaceDetectionOutput:
-            observed_pixels.append(tuple(int(value) for value in image[0, 0]))
-            return super().predict(image, minScore=minScore)
+        def predict(self, image: np.ndarray, *, options: FaceDetectionOptions) -> FaceDetectionOutput:
+            r, g, b = image[0, 0]
+            observed_pixels.append((int(r), int(g), int(b)))
+            return super().predict(image, options=options)
 
     with pytest.raises(RuntimeError, match="corpus changed"):
         run_qualification(
@@ -740,7 +750,7 @@ def test_atomic_result_cleans_temporary_file_when_replace_fails(tmp_path: Path, 
     def fail_replace(source: Path, destination: Path) -> None:
         raise OSError("replace failed")
 
-    monkeypatch.setattr(qualification_cli.os, "replace", fail_replace)
+    monkeypatch.setattr(os, "replace", fail_replace)
 
     with pytest.raises(OSError, match="replace failed"):
         write_public_result_atomic(output, {"schema": "test", "status": "ineligible"})
@@ -816,7 +826,7 @@ class TestFaceRotationDetector:
         mocker.patch.object(settings, "face_rotations", False)
         detector, session = detector_with_session(mocker)
 
-        result = detector.predict(Image.new("RGB", (320, 240)), minScore=0.7)
+        result = detector.predict(Image.new("RGB", (320, 240)), options=FaceDetectionOptions(min_score=0.7))
 
         assert session.run.call_count == 1
         assert result["boxes"].shape == (0, 4)
@@ -825,7 +835,7 @@ class TestFaceRotationDetector:
         mocker.patch.object(settings, "face_rotations", True)
         detector, session = detector_with_session(mocker)
 
-        result = detector.predict(Image.new("RGB", (320, 240)), minScore=0.7)
+        result = detector.predict(Image.new("RGB", (320, 240)), options=FaceDetectionOptions(min_score=0.7))
 
         assert session.run.call_count == 4
         assert result["boxes"].shape == (0, 4)
@@ -838,7 +848,7 @@ class TestFaceRotationDetector:
         )
         detector, _ = detector_with_session(mocker)
 
-        detector.predict(b"image", minScore=0.7)
+        detector.predict(b"image", options=FaceDetectionOptions(min_score=0.7))
 
         decode.assert_called_once_with(b"image")
 
@@ -848,14 +858,14 @@ class TestFaceRotationDetector:
         session.run.side_effect = [empty_scrfd_heads(), empty_scrfd_heads(), RuntimeError("rotation failed")]
 
         with pytest.raises(RuntimeError, match="rotation failed"):
-            detector.predict(Image.new("RGB", (320, 240)), minScore=0.7)
+            detector.predict(Image.new("RGB", (320, 240)), options=FaceDetectionOptions(min_score=0.7))
 
         assert session.run.call_count == 3
 
 
 class TestFaceRotationGeometry:
     def test_converts_detection_arrays_to_original_orientation(self) -> None:
-        faces = {
+        faces: FaceDetectionOutput = {
             "boxes": np.array([[20, 70, 40, 110]], dtype=np.float32),
             "scores": np.array([0.85], dtype=np.float32),
             "landmarks": np.array([[[20, 109], [20, 99], [30, 104], [35, 106], [35, 101]]], dtype=np.float32),
@@ -870,7 +880,7 @@ class TestFaceRotationGeometry:
         assert result.residual_rolls.tolist() == pytest.approx([90.0])
 
     def test_rejects_mismatched_source_detection_rows(self) -> None:
-        faces = {
+        faces: FaceDetectionOutput = {
             "boxes": np.zeros((1, 4), dtype=np.float32),
             "scores": np.zeros((0,), dtype=np.float32),
             "landmarks": np.zeros((1, 5, 2), dtype=np.float32),
@@ -880,7 +890,7 @@ class TestFaceRotationGeometry:
             detections_to_original(faces, 0, width=120, height=80)
 
     def test_rejects_non_finite_source_scores(self) -> None:
-        faces = {
+        faces: FaceDetectionOutput = {
             "boxes": np.zeros((1, 4), dtype=np.float32),
             "scores": np.array([np.nan], dtype=np.float32),
             "landmarks": np.zeros((1, 5, 2), dtype=np.float32),
@@ -899,7 +909,7 @@ class TestFaceRotationGeometry:
         faces[array_name] = faces[array_name].astype(np.float64)
 
         with pytest.raises(ValueError, match="float32"):
-            detections_to_original(faces, 0, width=120, height=80)
+            detections_to_original(cast(FaceDetectionOutput, faces), 0, width=120, height=80)
 
     @pytest.mark.parametrize(
         ("angle", "rotated", "expected"),
@@ -1166,7 +1176,7 @@ class TestFaceRotationMerge:
         assert result.faces["boxes"].shape == (0, 4)
         assert result.faces["scores"].shape == (0,)
         assert result.faces["landmarks"].shape == (0, 5, 2)
-        assert all(array.dtype == np.float32 for array in result.faces.values())
+        assert all(result.faces[key].dtype == np.float32 for key in ("boxes", "scores", "landmarks"))
         assert result.stats.selected_angles == ()
         assert result.stats.independent_faces == 0
 

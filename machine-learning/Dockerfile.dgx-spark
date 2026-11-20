@@ -1,154 +1,33 @@
-# Dockerfile for DGX Spark (ARM64 + NVIDIA Blackwell GB10, CUDA 13.3, Python 3.14)
-# Builds onnxruntime-gpu from source since no arm64 PyPI wheel exists for CUDA 13.
-#
-# CUDA 13.2.x and 13.3.0 cannot be used: their bundled CCCL (3.2.0 / 3.3.3) has an
-# ill-formed class-head name in cub/device/device_transform.cuh that GCC rejects
-# (NVIDIA/cccl#8833, microsoft/onnxruntime#28023). The fix landed in CCCL 3.3.4,
-# which ships with CUDA 13.3.1.
+# Immich ML for DGX Spark (ARM64, NVIDIA GB10, CUDA 13, Python 3.14).
 
-# ---------------------------------------------------------------------------
-# Stage 1: Build onnxruntime-gpu from source for ARM64 + Blackwell (SM_121)
-# ---------------------------------------------------------------------------
-FROM nvidia/cuda:13.3.1-cudnn-devel-ubuntu26.04@sha256:ac4f1f98a10e63a6c6fec134f6e234205f92498f794a49ea674fad3192f54a37 AS builder-ort
-
-# renovate: datasource=github-tags depName=microsoft/onnxruntime
-ARG ORT_VERSION="v1.28.0"
-
-# Concurrent compile jobs. Each nvcc job needs ~2 GB, so the default `--parallel`
-# (= nproc) can OOM on a box that is also running other workloads.
-ARG ORT_BUILD_JOBS=8
-
-# Python 3.14 is what Ubuntu 26.04 ships, so it comes straight from the distro.
-# Every stage uses that same interpreter, which keeps the wheel's cp314 ABI tag
-# valid all the way into the production image.
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    python3 python3-dev python3-venv python3-pip \
-    cmake git g++ && \
-    rm -rf /var/lib/apt/lists/*
-
-# ORT build needs numpy for Python::NumPy CMake target
-RUN python3 -m pip install --break-system-packages --ignore-installed numpy packaging wheel setuptools
-
-RUN git clone --depth 1 --branch ${ORT_VERSION} --recurse-submodules --shallow-submodules \
-    https://github.com/microsoft/onnxruntime.git /onnxruntime
-
-WORKDIR /onnxruntime
-
-# No source patches needed.
-#
-# - device_discovery.cc: the DRM/PCI discovery workaround that used to live here
-#   was for a bug fixed upstream (microsoft/onnxruntime#27806, in >= 1.27).
-#   It was also unnecessary on this host: GB10 exposes a complete DRM card
-#   (/sys/class/drm/card0 -> 000f:01:00.0, vendor 0x10de, class 0x030000), so
-#   stock discovery finds the GPU.
-# - ARCHITECTURES_WITH_ACCEL: the previous sed targeted cmake/CMakeLists.txt,
-#   but the variable lives in cmake/external/cuda_configuration.cmake — it was a
-#   silent no-op. It is not needed either; see the architecture note below.
-
-# CUDA architectures. GB10 is sm_121, but "121" on its own produces a CUDA EP
-# whose shared library cannot be loaded:
-#   undefined symbol: onnxruntime::llm::kernels::cutlass_kernels::
-#                     MoeGemmRunner<float,float,float,float>::getConfigs()
-# ORT keeps advertising CUDAExecutionProvider in get_available_providers() in
-# that state, so it only surfaces as a silent fallback to CPU when a session is
-# created. Two separate cmake rules have to be satisfied:
-#
-#   1. cmake/external/cuda_configuration.cmake compiles CUTLASS kernels only for
-#      ARCHITECTURES_WITH_KERNELS ("80" "86" "89" "90" "100" "110" "120"). 121
-#      matches none of them, so every kernel source is dropped while the call
-#      sites remain. Listing 120 satisfies this.
-#
-#   2. cmake/onnxruntime_providers_cuda.cmake builds the LLM object library —
-#      which is where MoeGemmRunner lives — from
-#         onnxruntime_filter_cuda_archs(... MIN_SM 75 EXCLUDE_SM120_REAL)
-#      and skips the library entirely when that list comes out empty. The filter
-#      drops every entry that is >= SM120 *and* ends in "-real", so "120;121"
-#      normalizes to "120a-real;121-real" and leaves nothing. Upstream expects a
-#      virtual (PTX) entry to survive here, which is what 121-virtual provides.
-#
-# Result: 120 for the CUTLASS kernels, 121 for native codegen of the ops Immich
-# actually runs (CLIP, ArcFace, OCR), 121-virtual so the LLM/MoE code ships as
-# PTX and the symbols exist. Immich never dispatches MoE ops, so the JIT cost of
-# the PTX path is never paid.
-# --compile_no_warning_as_error is required on Ubuntu 26.04. Its libstdc++ 15
-# marks <ciso646> as removed-in-C++20 with a #warning, and ORT compiles with
-# -Werror, so the CUTLASS/MoE targets that reach the header through
-# cuda_common.h (onnxruntime_providers_cuda_llm, ..._cuda_sm90_tma) fail to
-# build. GCC 13 on Ubuntu 24.04 does not emit that warning.
-RUN ./build.sh \
-    --config Release \
-    --build_wheel \
-    --allow_running_as_root \
-    --compile_no_warning_as_error \
-    --use_cuda \
-    --cuda_home /usr/local/cuda \
-    --cudnn_home /usr \
-    --cuda_version 13.3 \
-    --parallel ${ORT_BUILD_JOBS} \
-    --cmake_extra_defines \
-      "CMAKE_CUDA_ARCHITECTURES=120;121;121-virtual" \
-      onnxruntime_USE_FLASH_ATTENTION=OFF \
-    --skip_tests
-
-RUN mkdir /ort-wheel && cp build/Linux/Release/dist/onnxruntime_gpu-*.whl /ort-wheel/
-
-# ---------------------------------------------------------------------------
-# Stage 2: Install Immich ML Python deps + custom ORT wheel
-# ---------------------------------------------------------------------------
-# Same base as the prod stage, so the venv is built against exactly the
-# interpreter, glibc and CUDA runtime it will be copied onto. Dependencies with
-# native extensions publish compatible aarch64 wheels; pure-Python sdists need
-# no compiler toolchain in this stage.
-FROM nvidia/cuda:13.3.1-cudnn-runtime-ubuntu26.04@sha256:c95ab9284413f54e82c83f35016e59711ef9c32d5f5a586391b2825faa7f242c AS builder
+FROM nvidia/cuda:13.5.0-cudnn-runtime-ubuntu26.04@sha256:2edd1d20f1eab401e7ef6db80eff19532649c3a8f0d39d3bab5945544fbe1a1c AS builder
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     VIRTUAL_ENV=/opt/venv
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    python3 python3-venv && \
+    python3 python3-venv g++ git && \
     rm -rf /var/lib/apt/lists/*
 
-COPY --from=ghcr.io/astral-sh/uv:0.12.1@sha256:cf4eedcaa81655197f625739489effcbe71b61ceb1506f332c3facae5deceded /uv /uvx /bin/
+COPY --from=ghcr.io/astral-sh/uv:0.13.9@sha256:d3b601f0c7b118bc1753febf7c41cc80981df678445e0254284eecf84db79a7d /uv /uvx /bin/
 
-# This image resolves its dependencies from uv.dgx-spark.lock rather than the
-# shared uv.lock. RapidOCR depends on opencv-python, the GUI build, which lands
-# next to the opencv-python-headless this project declares — two copies of the
-# same native libraries. An override drops the GUI build.
-#
-# Keeping a separate lock leaves the upstream one untouched, so merges from
-# immich-app/immich stay conflict-free. uv has no flag for an alternate lock
-# path, so regenerate it out of tree, adding the override to the scratch copy of
-# pyproject.toml (it is recorded in the lock's [manifest] section):
-#   [tool.uv]
-#   override-dependencies = ["opencv-python; python_version < '3'"]
-#   cp pyproject.toml uv.lock "$tmp"/ && (cd "$tmp" && uv lock)
-#   cp "$tmp"/uv.lock uv.dgx-spark.lock
+# This image uses a separate lock to track the latest compatible ML dependencies.
+# Seed it from upstream uv.lock and upgrade the selected packages in a scratch
+# directory. Preserve upstream's override that keeps OpenCV headless.
 RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=bind,source=uv.dgx-spark.lock,target=uv.lock \
     --mount=type=bind,source=pyproject.toml,target=pyproject.toml \
-    uv sync --frozen --python /usr/bin/python3.14 --extra cpu --no-dev --no-editable --no-install-project --compile-bytecode --no-progress --active --link-mode copy
+    uv sync --frozen --python /usr/bin/python3.14 --extra cpu --no-dev --no-editable --no-install-project --no-install-package onnxruntime --compile-bytecode --no-progress --active --link-mode copy
 
-COPY --from=builder-ort /ort-wheel /ort-wheel
-# Uninstall the CPU onnxruntime installed by uv sync before putting in our
-# custom GPU wheel. onnxruntime and onnxruntime-gpu are different package
-# names, so they coexist in site-packages — and the CPU package's ABI-tagged
-# onnxruntime_pybind11_state.cpython-*.so takes import precedence over the GPU
-# package's plain onnxruntime_pybind11_state.so. Without this uninstall the
-# container silently runs on CPU with only Azure/CPU execution providers.
-#
-# The import check itself still lives in the prod stage, where it runs against
-# the venv as it is actually shipped.
-RUN uv pip uninstall onnxruntime onnxruntime-gpu 2>/dev/null || true && \
-    uv pip install --no-deps /ort-wheel/onnxruntime_gpu-*.whl && \
-    rm -rf /ort-wheel && \
-    test -f /opt/venv/lib/python3.14/site-packages/onnxruntime/capi/libonnxruntime_providers_cuda.so && \
-    test ! -e /opt/venv/lib/python3.14/site-packages/onnxruntime/capi/onnxruntime_pybind11_state.cpython-314-aarch64-linux-gnu.so
+# Official CPython 3.14 ARM64 wheel with CUDA 13. Pin the PyPI artifact and
+# verify its published hash before installing it, without pulling a CPU wheel.
+RUN printf '%s\n' 'onnxruntime-gpu @ https://files.pythonhosted.org/packages/c9/45/91f27e255116938a0b3d53a8987f3758897a4d6dd8780f8cc9adee18e58c/onnxruntime_gpu-1.32.0-cp314-cp314-manylinux_2_34_aarch64.whl --hash=sha256:0f1cf2ec565062f8b9713f0ef4ff5516cc32fc719c48d7fa7819235bf4996cd5' > /tmp/ort-requirements.txt && \
+    uv pip install --no-deps --require-hashes -r /tmp/ort-requirements.txt && \
+    rm /tmp/ort-requirements.txt && \
+    uv pip check
 
-# ---------------------------------------------------------------------------
-# Stage 3: Minimal production image
-# ---------------------------------------------------------------------------
-FROM nvidia/cuda:13.3.1-cudnn-runtime-ubuntu26.04@sha256:c95ab9284413f54e82c83f35016e59711ef9c32d5f5a586391b2825faa7f242c AS prod
+FROM nvidia/cuda:13.5.0-cudnn-runtime-ubuntu26.04@sha256:2edd1d20f1eab401e7ef6db80eff19532649c3a8f0d39d3bab5945544fbe1a1c AS prod
 
 # Ubuntu 26.04 renamed two runtime packages: libmimalloc2.0 -> libmimalloc3
 # (soname libmimalloc.so.3) and libglib2.0-0 -> libglib2.0-0t64.
@@ -173,6 +52,8 @@ ENV TRANSFORMERS_CACHE=/cache \
     PATH="/opt/venv/bin:$PATH" \
     PYTHONPATH=/usr/src \
     DEVICE=cuda \
+    ORT_DISABLE_TELEMETRY=1 \
+    CUDA_CACHE_PATH=/cache/jit/cuda \
     VIRTUAL_ENV=/opt/venv \
     MACHINE_LEARNING_CACHE_FOLDER=/cache \
     MACHINE_LEARNING_OCR_MODEL_OVERRIDE=PP-OCRv6_medium \
@@ -193,8 +74,9 @@ COPY --from=builder /opt/venv /opt/venv
 #      symbols from an incomplete CMAKE_CUDA_ARCHITECTURES. ORT keeps listing the
 #      provider in this case and silently falls back to CPU at session creation,
 #      so listing the providers alone is not a sufficient check.
-RUN python -c "\
-import ctypes, os, onnxruntime as ort; \
+RUN LD_LIBRARY_PATH="/usr/local/cuda/compat:${LD_LIBRARY_PATH}" python -c "\
+import ctypes, importlib.metadata as metadata, os, onnxruntime as ort; \
+assert not any(d.metadata['Name'] == 'onnxruntime' for d in metadata.distributions()), 'CPU wheel installed'; \
 from rapidocr.utils.typings import OCRVersion, ModelType; \
 assert OCRVersion['PPOCRV6'].value == 'PP-OCRv6', 'RapidOCR lacks PP-OCRv6 support'; \
 assert ModelType['MEDIUM'].value == 'medium', 'RapidOCR lacks the medium model type'; \
